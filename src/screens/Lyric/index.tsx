@@ -183,6 +183,20 @@ export default memo(({ componentId }: { componentId: string }) => {
     anchorRef.current = false
   }, [])
 
+  // 进度高水位：本曲已确认到达的最大播放时间（秒）。
+  // 根因：nowPlayTime 来自每 ~1s 的异步 getPosition() 轮询。点击歌词/空白区/翻页会先
+  // setProgress(目标) 立即改写 nowPlayTime，但播放器真正 seek 是异步的；在这期间若轮询
+  // 读到 seek 前的旧位置，nowPlayTime 会「回退」。自动跟随据此算出上一页并 setPage，
+  // 于是刚自动翻过去的新页又被拉回上一页。600ms 的 settle 窗口盖不住慢网络下的迟到轮询。
+  // 对策：跟随始终用 max(nowPlayTime, 高水位)；回退的轮询值不会让 target 倒退，页面不再回弹。
+  const progressHighRef = useRef(0)
+  const progressHighMusicIdRef = useRef(musicInfo.id)
+  // 用户主动 seek 后，把高水位重置到目标时间（含向后 seek），让进度能从新位置重新起步
+  const markSeekProgress = useCallback((timeSec: number) => {
+    progressHighRef.current = timeSec
+    progressHighMusicIdRef.current = musicIdRef.current
+  }, [])
+
   // 切上一首 seek 竞态：歌词异步就绪后我们 seek 到末页时间，但播放器 URL 加载完成后
   // handlePlayMusic 会用其捕获的旧 time（往往是 0）再 seekTo 覆盖，且这一步是异步的、
   // 可能远晚于我们的 seek。绝不能因为 nowPlayTime（被 setProgress 同步改写的 UI 状态）
@@ -200,8 +214,9 @@ export default memo(({ componentId }: { componentId: string }) => {
   // 窗口需足够长以覆盖慢网络下 handlePlayMusic 的迟到 seekTo（10 秒）
   const scheduleSwitchSeek = useCallback((targetId: string | null, timeSec: number) => {
     switchSeekRef.current = { id: targetId, time: timeSec, until: Date.now() + 10000, lastSeek: 0 }
+    markSeekProgress(timeSec)
     global.app_event.setProgress(timeSec)
-  }, [])
+  }, [markSeekProgress])
 
   // 守卫：窗口内只要真实进度落后目标（被播放器 seekTo(旧进度) 拉回）就重新 seek。
   // 不因"进度追上"而提前清除——那可能只是 setProgress 的同步假象，迟到的播放器覆盖会
@@ -349,7 +364,15 @@ export default memo(({ componentId }: { componentId: string }) => {
     // 主动 seek/翻页的稳定窗口内不跟随：等待异步 seek 完全生效、页面稳定后再恢复，
     // 避免旧 seek 生效瞬间用变化的 playLine 把页面拉回点击/播放的段落页。
     if (Date.now() < settleUntilRef.current) return
-    const target = pageForLine(lineIndexForTime(nowPlayTime))
+    // 切歌后重置高水位，否则上一首的高进度会把新歌定位到错误页
+    if (progressHighMusicIdRef.current !== musicInfo.id) {
+      progressHighRef.current = nowPlayTime
+      progressHighMusicIdRef.current = musicInfo.id
+    }
+    if (nowPlayTime > progressHighRef.current) progressHighRef.current = nowPlayTime
+    // 用高水位计算目标：轮询读到 seek 前旧位置造成的 nowPlayTime 回退不会让 target 倒退，
+    // 刚自动跟随翻过去的新页就不会被拉回上一页。
+    const target = pageForLine(lineIndexForTime(Math.max(nowPlayTime, progressHighRef.current)))
     if (anchorRef.current) {
       // 锚定中：只有播放进度真正推进到锚定页，才解除锚定恢复跟随；
       // 否则忽略中间态进度（切歌后常被重置为 0，在首页），页面稳稳停在锚定页。
@@ -474,8 +497,9 @@ export default memo(({ componentId }: { componentId: string }) => {
     markSettle()
     setSelectedLine(index)
     const time = lyricLines[index]?.time ?? 0
+    markSeekProgress(time / 1000)
     global.app_event.setProgress(time / 1000)
-  }, [lyricLines, cancelSwitchSeek, markSettle])
+  }, [lyricLines, cancelSwitchSeek, markSettle, markSeekProgress])
 
   // 点击歌词页空白区域：切换到下一段（高亮行的下一行）播放。
   // 歌词行自身的 TouchableOpacity 会优先响应点击，因此只有点到没有文字的空白处才会走到这里。
@@ -488,8 +512,9 @@ export default memo(({ componentId }: { componentId: string }) => {
     markSettle()
     setSelectedLine(next)
     const time = lyricLines[next]?.time ?? 0
+    markSeekProgress(time / 1000)
     global.app_event.setProgress(time / 1000)
-  }, [lyricLines, highlightLine, cancelSwitchSeek, markSettle])
+  }, [lyricLines, highlightLine, cancelSwitchSeek, markSettle, markSeekProgress])
 
   const goPage = useCallback((delta: number) => {
     if (navLockRef.current) return
@@ -508,8 +533,9 @@ export default memo(({ componentId }: { componentId: string }) => {
     setPage(target)
     pagerRef.current?.setPage(target + SENTINEL)
     const lineIndex = clamp(realPages[target]?.start ?? 0, 0, Math.max(0, lyricLines.length - 1))
+    markSeekProgress((lyricLines[lineIndex]?.time ?? 0) / 1000)
     global.app_event.setProgress((lyricLines[lineIndex]?.time ?? 0) / 1000)
-  }, [realPages, realPageCount, lyricLines, lockNav, requestSwitch, cancelSwitchSeek, markSettle])
+  }, [realPages, realPageCount, lyricLines, lockNav, requestSwitch, cancelSwitchSeek, markSettle, markSeekProgress])
 
   const handleTogglePlay = useCallback(() => {
     togglePlay()
