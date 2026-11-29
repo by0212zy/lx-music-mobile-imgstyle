@@ -172,6 +172,11 @@ declare global {
       'player.isEnableAudioOffload': boolean
 
       /**
+       * 跳过无声段落：自动跳过歌词时间轴中较长的间奏（无人声）间隔
+       */
+      'player.skipSilence': boolean
+
+      /**
        * 是否显示歌词翻译
        */
       'player.isShowLyricTranslation': boolean

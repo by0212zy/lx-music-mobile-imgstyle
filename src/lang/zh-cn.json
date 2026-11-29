@@ -366,6 +366,8 @@
   "setting_play_show_translation": "显示歌词翻译（如果可用）",
   "setting_player": "播放设置",
   "setting_player_save_play_time": "记住播放进度",
+  "setting_player_skip_silence": "跳过无声段落",
+  "setting_player_skip_silence_tip": "开启后，播放到歌词中较长的无歌词间隔（间奏 / 无人声段）时会自动跳到下一段。依赖歌曲歌词里的准确时间轴。",
   "setting_search": "搜索设置",
   "setting_search_show_history_search": "显示历史搜索记录",
   "setting_search_show_hot_search": "显示热门搜索",

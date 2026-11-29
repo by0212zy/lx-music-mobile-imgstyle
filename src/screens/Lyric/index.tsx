@@ -28,8 +28,11 @@ import { createStyle } from '@/utils/tools'
 const clamp = (value: number, min: number, max: number) => Math.min(max, Math.max(min, value))
 const SENTINEL = 1
 const NAV_LOCK_MS = 450
-// 用户拖拽后多久内的 pageSelected 视为真实手势（仅作 fallback；主判据是 dragging 状态会话标志）
-const USER_DRAG_WINDOW = 2000
+// 用户拖拽后多久内的 pageSelected 视为真实手势（仅作 fallback；主判据是 dragging 状态会话标志）。
+// 收紧到 900ms：过长会让"程序 setPage 的异步回声"被误判为用户手势，从而用旧页覆盖 pageRef。
+const USER_DRAG_WINDOW = 900
+// 程序 setPage 后守卫窗口：窗口内的 onPageSelected 只认目标真实页，其余（旧页/中间态/哨兵）一律忽略。
+const PROGRAM_FLIP_WINDOW = 1300
 // 切歌等待新歌词就绪的最长时间（超时后兜底定位到首页，绝不用旧歌词分页）
 const SWITCH_WAIT_MS = 5000
 
@@ -183,6 +186,16 @@ export default memo(({ componentId }: { componentId: string }) => {
     anchorRef.current = false
   }, [])
 
+  // 程序翻页守卫：记录最近一次"程序主动 setPage"的目标真实页与截止时间。
+  // PagerView 的 onPageSelected 是异步回声，在翻页动画的中间态可能报告旧页；
+  // 若把旧页回声当用户手势处理（覆盖 pageRef 并 setPage 回旧页），就表现为"翻页后退回上一页"。
+  // 守卫窗口内只接受"目标真实页"的回声落地，其余一律忽略；用户真实拖拽会立即解除守卫。
+  const programFlipRef = useRef<{ page: number, until: number } | null>(null)
+  const programmaticSetPage = useCallback((page: number) => {
+    programFlipRef.current = { page, until: Date.now() + PROGRAM_FLIP_WINDOW }
+    pagerRef.current?.setPage(page + SENTINEL)
+  }, [])
+
   // 进度高水位：本曲已确认到达的最大播放时间（秒）。
   // 根因：nowPlayTime 来自每 ~1s 的异步 getPosition() 轮询。点击歌词/空白区/翻页会先
   // setProgress(目标) 立即改写 nowPlayTime，但播放器真正 seek 是异步的；在这期间若轮询
@@ -287,6 +300,8 @@ export default memo(({ componentId }: { componentId: string }) => {
     if (state === 'dragging') {
       userDragRef.current = true
       dragAtRef.current = Date.now()
+      // 用户真实接管：立即解除程序翻页守卫，让本次拖拽的落点按正常手势处理
+      programFlipRef.current = null
       // 用户一开始拖动就暂停自动跟随：否则播放推进的 effect 会在拖动过程中
       // setPage 把页面拉回当前播放页，表现为"滑到下一页又弹回去"。
       // 松手后由 handlePageSelected 根据最终落点决定是否恢复跟随。
@@ -337,6 +352,24 @@ export default memo(({ componentId }: { componentId: string }) => {
     }
 
     const realPage = clamp(position - SENTINEL, 0, Math.max(0, realPageCount - 1))
+
+    // 程序翻页守卫：窗口内只接受"程序目标页"的回声落地。
+    // 翻页动画的中间态/旧页回声会报告上一页，若此时当作 settle 落点处理，
+    // 会把刚自动翻过去的新页重新 setPage 回旧页——即"末段翻页退回上一页"。
+    const flip = programFlipRef.current
+    if (flip && Date.now() < flip.until) {
+      if (realPage === flip.page) {
+        // 目标页回声到达：正常落地并结束守卫
+        programFlipRef.current = null
+        pageRef.current = realPage
+        setPage(realPage)
+        setSelectedLine(null)
+      }
+      // 非目标页回声：忽略，绝不覆盖 pageRef / syncMode / 触发 setPage
+      return
+    }
+    if (flip) programFlipRef.current = null
+
     pageRef.current = realPage
     setPage(realPage)
     setSelectedLine(null)
@@ -386,8 +419,8 @@ export default memo(({ componentId }: { componentId: string }) => {
     if (target === pageRef.current) return
     pageRef.current = target
     setPage(target)
-    pagerRef.current?.setPage(target + SENTINEL)
-  }, [nowPlayTime, pageForLine, lineIndexForTime, musicInfo.id])
+    programmaticSetPage(target)
+  }, [nowPlayTime, pageForLine, lineIndexForTime, musicInfo.id, programmaticSetPage])
 
   // 首次装载：歌词就绪后重建 PagerView 定位到当前播放行
   useEffect(() => {
@@ -531,11 +564,11 @@ export default memo(({ componentId }: { componentId: string }) => {
     setSelectedLine(null)
     pageRef.current = target
     setPage(target)
-    pagerRef.current?.setPage(target + SENTINEL)
+    programmaticSetPage(target)
     const lineIndex = clamp(realPages[target]?.start ?? 0, 0, Math.max(0, lyricLines.length - 1))
     markSeekProgress((lyricLines[lineIndex]?.time ?? 0) / 1000)
     global.app_event.setProgress((lyricLines[lineIndex]?.time ?? 0) / 1000)
-  }, [realPages, realPageCount, lyricLines, lockNav, requestSwitch, cancelSwitchSeek, markSettle, markSeekProgress])
+  }, [realPages, realPageCount, lyricLines, lockNav, requestSwitch, cancelSwitchSeek, markSettle, markSeekProgress, programmaticSetPage])
 
   const handleTogglePlay = useCallback(() => {
     togglePlay()
@@ -545,8 +578,8 @@ export default memo(({ componentId }: { componentId: string }) => {
     const target = clamp(pageForLine(playLine), 0, Math.max(0, realPageCount - 1))
     pageRef.current = target
     setPage(target)
-    pagerRef.current?.setPage(target + SENTINEL)
-  }, [pageForLine, playLine, realPageCount, cancelSwitchSeek, markSettle])
+    programmaticSetPage(target)
+  }, [pageForLine, playLine, realPageCount, cancelSwitchSeek, markSettle, programmaticSetPage])
 
   const renderPage = (slide: Slide) => (
     <TouchableWithoutFeedback key={slide.key} onPress={handleBlankPress} disabled={!!slide.sentinel}>

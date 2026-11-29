@@ -366,6 +366,8 @@
   "setting_play_show_translation": "Show translated lyrics if available",
   "setting_player": "Playback",
   "setting_player_save_play_time": "Remember playback progress",
+  "setting_player_skip_silence": "Skip silent parts",
+  "setting_player_skip_silence_tip": "When enabled, playback automatically jumps to the next line upon reaching a long gap without lyrics (instrumental / no-vocal part). Requires accurate timestamps in the lyrics.",
   "setting_search": "Search",
   "setting_search_show_history_search": "Enable Search History",
   "setting_search_show_hot_search": "Enable Top Searches",

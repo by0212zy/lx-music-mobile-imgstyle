@@ -11,6 +11,13 @@ import { onScreenStateChange } from '@/utils/nativeModules/utils'
 import { AppState } from 'react-native'
 import { playNext } from '@/core/player/player'
 import { initListenProgress, setListenProgress, flushListenProgress } from '@/core/listenProgress'
+import { getLyricLines } from '@/plugins/lyric'
+
+// 图片样式版：跳过无声段落
+// 相邻两行歌词时间间隔 >= 该值（毫秒）视为「无歌词的间奏 / 无人声段」
+const SILENCE_GAP_MIN_MS = 8000
+// 当前行至少展示该时长（毫秒）后才跳过后半段，避免刚到该行就瞬间跳过
+const SILENCE_HOLD_MS = 2500
 
 const delaySavePlayInfo = throttleBackgroundTimer(() => {
   void savePlayInfo({
@@ -29,6 +36,9 @@ export default () => {
   let updateTimeout: number | null = null
   let introSkippedId: string | null = ''
   let outroSkippedId: string | null = ''
+  // 正在执行的无声段跳过：真实 seek 异步生效前，轮询可能仍返回旧位置，
+  // 此时把显示进度钳制在目标时间，避免回跳与重复触发跳过。
+  let silenceSkipHold: { id: string | null, targetTime: number } | null = null
 
   let isScreenOn = true
 
@@ -57,6 +67,43 @@ export default () => {
           void playNext()
           return
         }
+      }
+
+      // 图片样式版：跳过无声段落（歌词中较长的无歌词间隔 / 间奏）
+      const skipSilence = settingState.setting['player.skipSilence'] ?? false
+      if (skipSilence) {
+        // 上一次跳过的 seek 尚未生效：钳制显示进度，避免读到旧位置后回跳或重复触发
+        if (silenceSkipHold && silenceSkipHold.id === id) {
+          if (position < silenceSkipHold.targetTime - 0.3) {
+            setNowPlayTime(silenceSkipHold.targetTime)
+            return
+          }
+          silenceSkipHold = null
+        }
+
+        const lines = getLyricLines()
+        if (lines && lines.length > 1) {
+          const ms = position * 1000
+          // 找到当前所在的歌词行区间 [line[i].time, line[i+1].time)
+          for (let i = 0; i < lines.length - 1; i++) {
+            const t1 = lines[i]?.time ?? 0
+            const t2 = lines[i + 1]?.time ?? 0
+            if (ms >= t1 && ms < t2) {
+              const gap = t2 - t1
+              // 间隔足够长视为无声段；且当前行已展示一小段时间，避免刚到该行就瞬间跳过
+              if (gap >= SILENCE_GAP_MIN_MS && ms >= t1 + SILENCE_HOLD_MS) {
+                const targetSec = t2 / 1000
+                silenceSkipHold = { id, targetTime: targetSec }
+                setNowPlayTime(targetSec)
+                void setCurrentTime(targetSec)
+                return
+              }
+              break
+            }
+          }
+        }
+      } else {
+        silenceSkipHold = null
       }
 
       setNowPlayTime(position)
@@ -160,6 +207,7 @@ export default () => {
   const handleSetPlayInfo = () => {
     introSkippedId = ''
     outroSkippedId = ''
+    silenceSkipHold = null
     // restorePlayTime = playProgress.nowPlayTime
     // void setCurrentTime(playerState.progress.nowPlayTime)
     // setMaxplayTime(playProgress.maxPlayTime)
