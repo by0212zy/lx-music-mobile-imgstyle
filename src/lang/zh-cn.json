@@ -367,7 +367,7 @@
   "setting_player": "播放设置",
   "setting_player_save_play_time": "记住播放进度",
   "setting_player_skip_silence": "跳过无声段落",
-  "setting_player_skip_silence_tip": "开启后，播放到歌词中较长的无歌词间隔（间奏 / 无人声段）时会自动跳到下一段。依赖歌曲歌词里的准确时间轴。",
+  "setting_player_skip_silence_tip": "开启后，按真实音频波形检测静音段，播放到空白/无声片段（哪怕很短）时自动跳过。首次播放某首歌会在后台下载并分析音频，分析完即可生效；结果会缓存，依赖本地解码能力。",
   "setting_search": "搜索设置",
   "setting_search_show_history_search": "显示历史搜索记录",
   "setting_search_show_hot_search": "显示热门搜索",

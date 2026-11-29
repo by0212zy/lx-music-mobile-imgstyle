@@ -52,6 +52,7 @@ export const storageDataPrefix = {
   musicOtherSource: '@music_other_source__',
   playInfo: '@play_info',
   listenProgress: '@listen_progress',
+  silenceRanges: '@silence_ranges__',
 
   syncAuthKey: '@sync_auth_key',
   syncHost: '@sync_host',

@@ -20,6 +20,7 @@ import {
   removeTempPlayList,
 } from '@/core/player/tempPlayList'
 import { getMusicUrl, getPicPath, getLyricInfo } from '@/core/music'
+import { ensureSilenceRanges } from '@/core/silenceDetect'
 import { requestMsg } from '@/utils/message'
 import { getRandom } from '@/utils/common'
 import { filterList } from './utils'
@@ -141,6 +142,11 @@ export const setMusicUrl = (musicInfo: LX.Music.MusicInfo | LX.Download.ListItem
   void getMusicPlayUrl(musicInfo, isRefresh).then((url) => {
     if (!url) return
     setResource(musicInfo, url, playerState.progress.nowPlayTime)
+    // 图片样式版：拿到播放 URL 后后台准备真实音频波形的静音段（开关开启时生效，失败静默）
+    if (settingState.setting['player.skipSilence']) {
+      const id = ('progress' in musicInfo ? musicInfo.metadata.musicInfo : musicInfo).id
+      void ensureSilenceRanges(id, url)
+    }
   }).catch((err: any) => {
     console.log(err)
     setStatusText(err.message as string)
