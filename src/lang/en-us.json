@@ -366,8 +366,6 @@
   "setting_play_show_translation": "Show translated lyrics if available",
   "setting_player": "Playback",
   "setting_player_save_play_time": "Remember playback progress",
-  "setting_player_skip_silence": "Skip silent parts",
-  "setting_player_skip_silence_tip": "When enabled, detects silent parts from the real audio waveform and skips blank/silent segments (even short ones). On first play of a song, the audio is downloaded and analyzed in the background; results are cached. Requires local audio decoding.",
   "setting_search": "Search",
   "setting_search_show_history_search": "Enable Search History",
   "setting_search_show_hot_search": "Enable Top Searches",

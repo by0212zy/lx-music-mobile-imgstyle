@@ -121,9 +121,6 @@ export const useLrcPlay = (autoUpdate = true) => {
   return lrcInfo
 }
 
-// 同步获取当前已解析的歌词行（供播放层做「跳过无声段落」间隔检测）
-export const getLyricLines = (): Lines => lrcTools.currentLines
-
 // on lyric set hook
 export const useLrcSet = () => {
   const [lines, setLines] = useState<Lines>(lrcTools.currentLines)

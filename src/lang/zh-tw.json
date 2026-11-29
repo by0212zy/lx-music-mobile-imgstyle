@@ -366,8 +366,6 @@
   "setting_play_show_translation": "顯示歌詞翻譯（如果可用）",
   "setting_player": "播放設定",
   "setting_player_save_play_time": "記住播放進度",
-  "setting_player_skip_silence": "跳過無聲段落",
-  "setting_player_skip_silence_tip": "開啟後，依真實音訊波形偵測靜音段，播放到空白/無聲片段（即使很短）時自動略過。首次播放某首歌會在背景下載並分析音訊，分析完成即生效；結果會快取，依賴本機解碼能力。",
   "setting_search": "搜尋設定",
   "setting_search_show_history_search": "顯示歷史搜尋記錄",
   "setting_search_show_hot_search": "顯示熱門搜尋",
