@@ -186,6 +186,18 @@ export default memo(({ componentId }: { componentId: string }) => {
     anchorRef.current = false
   }, [])
 
+  // 用户页面锁——彻底解决「点击歌词段落再瞬间翻页跳回之前页」。
+  // 用户主动点击歌词/翻页/导航后，锁定目标页。锁期间：
+  //   1) 自动跟随 effect 绝不改页；
+  //   2) onPageSelected 的非目标页回声一律忽略（PagerView 在 children 重渲染、
+  //      翻页动画中间态会发出报告「旧页」的程序性回声，这是跳回旧页的元凶）。
+  // 解锁条件不用易失效的时间窗口，而是「播放进度自然推进到锁定页或之后」——
+  // 只有内容真正跟上用户正在看的页，才把页面控制权交还给自动跟随。
+  const userPageLockRef = useRef<{ page: number } | null>(null)
+  const lockUserPage = useCallback((page: number) => {
+    userPageLockRef.current = { page }
+  }, [])
+
   // 程序翻页守卫：记录最近一次"程序主动 setPage"的目标真实页与截止时间。
   // PagerView 的 onPageSelected 是异步回声，在翻页动画的中间态可能报告旧页；
   // 若把旧页回声当用户手势处理（覆盖 pageRef 并 setPage 回旧页），就表现为"翻页后退回上一页"。
@@ -320,7 +332,8 @@ export default memo(({ componentId }: { componentId: string }) => {
         // 轻点/轻扫后若仍停在播放页，恢复自动跟随，避免丢失跟随；
         // 若停在别的页则保持暂停（由 handlePageSelected 已决定），不会被拉回。
         // 主动 seek/翻页的稳定窗口内绝不恢复，否则异步 seek 生效时会把页面拉回。
-        if (Date.now() >= settleUntilRef.current && pageRef.current === pageForLine(playLineRef.current)) syncModeRef.current = true
+        // 有用户页面锁时也绝不恢复——锁由进度 effect 在进度追上后才解除。
+        if (!userPageLockRef.current && Date.now() >= settleUntilRef.current && pageRef.current === pageForLine(playLineRef.current)) syncModeRef.current = true
       }, 400)
     }
   }, [pageForLine])
@@ -332,56 +345,55 @@ export default memo(({ componentId }: { componentId: string }) => {
   const handlePageSelected = useCallback(({ nativeEvent }: PagerViewOnPageSelectedEvent) => {
     if (pendingSwitchRef.current) return
     if (navLockRef.current) return
-    const isUserDrag = userDragRef.current || (Date.now() - dragAtRef.current < USER_DRAG_WINDOW)
     const position = nativeEvent.position
     const slide = slides[position]
     if (!slide) return
 
+    // 程序翻页守卫目标页（仅窗口内有效）
+    const flip = programFlipRef.current
+    const flipTarget = flip && Date.now() < flip.until ? flip.page : null
+    // 用户真实拖拽会话（会话标志为准，慢速拖动不误判）
+    const isUserDrag = userDragRef.current || (Date.now() - dragAtRef.current < USER_DRAG_WINDOW)
+
+    // 【关键修复】只信任「用户拖拽落点」与「程序翻页的目标页回声」两类 onPageSelected。
+    // 其余都是 PagerView 因 children/key 重渲染或翻页动画中间态发出的程序性回声，
+    // 报告的是旧页。旧代码在此无条件 pageRef=realPage/setPage(realPage)，于是刚翻过去
+    // 的新页被旧页回声拉回——这正是「点击歌词再瞬间翻页跳回之前页」的根因。
+    const trusted = isUserDrag || (flipTarget !== null && position - SENTINEL === flipTarget)
+    if (!trusted) return
+
     if (slide.sentinel) {
-      // 仅用户真实手势滑到哨兵页才切歌；程序性事件（children 变化/重建）一律忽略
-      if (isUserDrag) {
-        requestSwitch(slide.sentinel)
-      } else {
-        // 程序性落到哨兵页：回弹到相邻真实页，杜绝卡在「滑动切换下一首」空白页
-        const fallback = slide.sentinel === 'prev' ? SENTINEL : SENTINEL + Math.max(0, realPageCount - 1)
-        pagerRef.current?.setPage(fallback)
-      }
+      // 仅用户真实手势滑到哨兵页才切歌；程序翻页守卫下落到哨兵一律忽略
+      if (isUserDrag) requestSwitch(slide.sentinel)
       dragAtRef.current = 0
       userDragRef.current = false
+      programFlipRef.current = null
+      userPageLockRef.current = null
       return
     }
 
     const realPage = clamp(position - SENTINEL, 0, Math.max(0, realPageCount - 1))
 
-    // 程序翻页守卫：窗口内只接受"程序目标页"的回声落地。
-    // 翻页动画的中间态/旧页回声会报告上一页，若此时当作 settle 落点处理，
-    // 会把刚自动翻过去的新页重新 setPage 回旧页——即"末段翻页退回上一页"。
-    const flip = programFlipRef.current
-    if (flip && Date.now() < flip.until) {
-      if (realPage === flip.page) {
-        // 目标页回声到达：正常落地并结束守卫
-        programFlipRef.current = null
-        pageRef.current = realPage
-        setPage(realPage)
-        setSelectedLine(null)
-      }
-      // 非目标页回声：忽略，绝不覆盖 pageRef / syncMode / 触发 setPage
-      return
+    if (flipTarget !== null) {
+      // 程序翻页窗口内只认目标页，其他一律忽略
+      if (realPage !== flipTarget) return
+      programFlipRef.current = null
     }
-    if (flip) programFlipRef.current = null
 
     pageRef.current = realPage
     setPage(realPage)
     setSelectedLine(null)
+
     if (isUserDrag) {
+      // 用户翻页落地：锁定落点，防止异步 seek / 旧页回声把页面拉回
+      lockUserPage(realPage)
       anchorRef.current = false
-      // 主动 seek/翻页的稳定窗口内不恢复跟随；窗口外才按「落点是否播放页」决定。
-      // 否则旧 seek 生效时 playLine 变化会把页面拉回点击的段落页。
-      syncModeRef.current = Date.now() >= settleUntilRef.current && (realPage === pageForLine(playLineRef.current))
+      syncModeRef.current = false
       dragAtRef.current = 0
       userDragRef.current = false
     }
-  }, [slides, realPageCount, pageForLine, requestSwitch])
+    // 程序翻页（自动跟随）落地不设用户锁，syncMode 由进度 effect 管理
+  }, [slides, realPageCount, requestSwitch, lockUserPage])
 
   // 播放进度变化自动跟随（仅在同步模式、无切歌事务时）
   // 目标行与高亮标识符统一由 nowPlayTime 推导的 playLine 计算，二者永不脱节；
@@ -406,6 +418,19 @@ export default memo(({ componentId }: { componentId: string }) => {
     // 用高水位计算目标：轮询读到 seek 前旧位置造成的 nowPlayTime 回退不会让 target 倒退，
     // 刚自动跟随翻过去的新页就不会被拉回上一页。
     const target = pageForLine(lineIndexForTime(Math.max(nowPlayTime, progressHighRef.current)))
+
+    // 用户页面锁：用户主动操作后，只有播放进度自然推进到锁定页（或之后）才交还控制权。
+    // 进度落后于锁定页时页面纹丝不动——异步 seek 的旧进度、PagerView 旧页回声都拉不回。
+    // 这比时间窗口可靠：慢网络下 seek/回声迟到多久都不会误触发回弹。
+    const lock = userPageLockRef.current
+    if (lock) {
+      if (target < lock.page) return
+      // 进度追上用户所在页：解锁并恢复跟随
+      userPageLockRef.current = null
+      syncModeRef.current = true
+      anchorRef.current = false
+    }
+
     if (anchorRef.current) {
       // 锚定中：只有播放进度真正推进到锚定页，才解除锚定恢复跟随；
       // 否则忽略中间态进度（切歌后常被重置为 0，在首页），页面稳稳停在锚定页。
@@ -429,6 +454,7 @@ export default memo(({ componentId }: { componentId: string }) => {
     if (pendingSwitchRef.current) return
     didInitRef.current = true
     positionedMusicIdRef.current = musicInfo.id
+    userPageLockRef.current = null
     // 用真实播放进度时间定位，而非 playLine（歌词刚就绪时它可能仍是 -1/0 中间态，
     // 会导致首次定位到首页、随后再跳到播放页的乱跳）。
     const lineIdx = lineIndexForTime(nowPlayTimeRef.current)
@@ -473,6 +499,7 @@ export default memo(({ componentId }: { componentId: string }) => {
     autoSwitchRef.current = null
     didInitRef.current = true
     positionedMusicIdRef.current = musicInfo.id
+    userPageLockRef.current = null
     syncModeRef.current = true
     dragAtRef.current = 0
     // prev 定位到末页后必须锚定：切歌会把播放进度重置到开头，playLine 落在首页，
@@ -507,6 +534,7 @@ export default memo(({ componentId }: { componentId: string }) => {
 
     autoSwitchRef.current = null
     positionedMusicIdRef.current = musicInfo.id
+    userPageLockRef.current = null
     cancelSwitchSeek()
     pendingSwitchRef.current = null
     syncModeRef.current = true
@@ -528,11 +556,13 @@ export default memo(({ componentId }: { componentId: string }) => {
   const handleLinePress = useCallback((index: number) => {
     cancelSwitchSeek()
     markSettle()
+    // 锁定点击行所在页：紧随其后的翻页/迟到 seek/回声都不能把页面拉回这一页
+    lockUserPage(pageForLine(index))
     setSelectedLine(index)
     const time = lyricLines[index]?.time ?? 0
     markSeekProgress(time / 1000)
     global.app_event.setProgress(time / 1000)
-  }, [lyricLines, cancelSwitchSeek, markSettle, markSeekProgress])
+  }, [lyricLines, cancelSwitchSeek, markSettle, markSeekProgress, pageForLine, lockUserPage])
 
   // 点击歌词页空白区域：切换到下一段（高亮行的下一行）播放。
   // 歌词行自身的 TouchableOpacity 会优先响应点击，因此只有点到没有文字的空白处才会走到这里。
@@ -543,11 +573,12 @@ export default memo(({ componentId }: { componentId: string }) => {
     syncModeRef.current = true
     const next = clamp(highlightLine + 1, 0, lyricLines.length - 1)
     markSettle()
+    lockUserPage(pageForLine(next))
     setSelectedLine(next)
     const time = lyricLines[next]?.time ?? 0
     markSeekProgress(time / 1000)
     global.app_event.setProgress(time / 1000)
-  }, [lyricLines, highlightLine, cancelSwitchSeek, markSettle, markSeekProgress])
+  }, [lyricLines, highlightLine, cancelSwitchSeek, markSettle, markSeekProgress, pageForLine, lockUserPage])
 
   const goPage = useCallback((delta: number) => {
     if (navLockRef.current) return
@@ -561,6 +592,7 @@ export default memo(({ componentId }: { componentId: string }) => {
     if (target === pageRef.current) return
     lockNav()
     markSettle()
+    lockUserPage(target)
     setSelectedLine(null)
     pageRef.current = target
     setPage(target)
@@ -568,18 +600,19 @@ export default memo(({ componentId }: { componentId: string }) => {
     const lineIndex = clamp(realPages[target]?.start ?? 0, 0, Math.max(0, lyricLines.length - 1))
     markSeekProgress((lyricLines[lineIndex]?.time ?? 0) / 1000)
     global.app_event.setProgress((lyricLines[lineIndex]?.time ?? 0) / 1000)
-  }, [realPages, realPageCount, lyricLines, lockNav, requestSwitch, cancelSwitchSeek, markSettle, markSeekProgress, programmaticSetPage])
+  }, [realPages, realPageCount, lyricLines, lockNav, requestSwitch, cancelSwitchSeek, markSettle, markSeekProgress, programmaticSetPage, lockUserPage])
 
   const handleTogglePlay = useCallback(() => {
     togglePlay()
     cancelSwitchSeek()
     markSettle()
+    lockUserPage(pageForLine(playLine))
     setSelectedLine(null)
     const target = clamp(pageForLine(playLine), 0, Math.max(0, realPageCount - 1))
     pageRef.current = target
     setPage(target)
     programmaticSetPage(target)
-  }, [pageForLine, playLine, realPageCount, cancelSwitchSeek, markSettle, programmaticSetPage])
+  }, [pageForLine, playLine, realPageCount, cancelSwitchSeek, markSettle, programmaticSetPage, lockUserPage])
 
   const renderPage = (slide: Slide) => (
     <TouchableWithoutFeedback key={slide.key} onPress={handleBlankPress} disabled={!!slide.sentinel}>
