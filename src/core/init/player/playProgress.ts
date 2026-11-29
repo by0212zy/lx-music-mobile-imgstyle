@@ -1,6 +1,6 @@
 import { updateListMusics } from '@/core/list'
 import { setMaxplayTime, setNowPlayTime } from '@/core/player/progress'
-import { setCurrentTime, getDuration, getPosition } from '@/plugins/player'
+import { setCurrentTime, getDuration, getPosition, setPlaybackRate } from '@/plugins/player'
 import { formatPlayTime2 } from '@/utils/common'
 import { savePlayInfo } from '@/utils/data'
 import { throttleBackgroundTimer } from '@/utils/tools'
@@ -11,7 +11,13 @@ import { onScreenStateChange } from '@/utils/nativeModules/utils'
 import { AppState } from 'react-native'
 import { playNext } from '@/core/player/player'
 import { initListenProgress, setListenProgress, flushListenProgress } from '@/core/listenProgress'
-import { getSilenceRangeAt } from '@/core/silenceDetect'
+import { getSilenceRanges } from '@/core/silenceDetect'
+
+// 图片样式版：静音段用「高倍速平滑掠过」代替 seek。
+// ExoPlayer 的 setPlaybackParameters（TrackPlayer.setRate）立即生效、无缓冲，
+// 听感上没有 seek 的停顿；同时把显示进度钉在段尾，歌词/进度条瞬间掠过静音段。
+const SILENCE_FLY_RATE = 12 // 掠过静音段的倍速（12x：几秒静音零点几秒流过，几乎无感）
+const SILENCE_FLY_POLL_MS = 16 // 掠过期间的高频轮询间隔（毫秒），精确捕捉段尾
 
 const delaySavePlayInfo = throttleBackgroundTimer(() => {
   void savePlayInfo({
@@ -30,11 +36,22 @@ export default () => {
   let updateTimeout: number | null = null
   let introSkippedId: string | null = ''
   let outroSkippedId: string | null = ''
-  // 正在执行的无声段跳过：真实 seek 异步生效前，轮询可能仍返回旧位置，
-  // 此时把显示进度钳制在目标时间，避免回跳与重复触发跳过。
-  let silenceSkipHold: { id: string | null, targetTime: number } | null = null
+  // 正在高速掠过的静音段：{ id, endSec }
+  let silenceFly: { id: string | null, endSec: number } | null = null
+  // 播放器的实际倍速（可能正被静音掠过临时提高），用于准确还原
+  let effectiveRate = settingState.setting['player.playbackRate'] || 1
 
   let isScreenOn = true
+
+  // 还原播放器倍速到用户设定值，并结束静音掠过
+  // resumePolling=true 时把轮询间隔从高频恢复到正常（暂停/停止场景由调用方自行 clear）
+  const resetSilenceFly = (resumePolling = false) => {
+    if (!silenceFly) return
+    silenceFly = null
+    effectiveRate = settingState.setting['player.playbackRate'] || 1
+    void setPlaybackRate(effectiveRate)
+    if (resumePolling && playerState.isPlay) startUpdateTimeout(false)
+  }
 
   const getCurrentTime = () => {
     let id = playerState.musicInfo.id
@@ -66,26 +83,30 @@ export default () => {
       // 图片样式版：跳过无声段落（基于真实音频波形检测出的静音段）
       const skipSilence = settingState.setting['player.skipSilence'] ?? false
       if (skipSilence) {
-        // 上一次跳过的 seek 尚未生效：钳制显示进度，避免读到旧位置后回跳或重复触发
-        if (silenceSkipHold && silenceSkipHold.id === id) {
-          if (position < silenceSkipHold.targetTime - 0.3) {
-            setNowPlayTime(silenceSkipHold.targetTime)
+        // 正在高速掠过静音段：把显示进度钉在段尾，视觉/歌词瞬间跳过，
+        // 音频以高速无缓冲地流过这段静音，用户听不到任何 seek 停顿。
+        if (silenceFly && silenceFly.id === id) {
+          if (position < silenceFly.endSec - 0.05) {
+            setNowPlayTime(silenceFly.endSec)
             return
           }
-          silenceSkipHold = null
+          // 已掠过段尾：还原正常倍速，回到真实进度
+          resetSilenceFly(true)
+          setNowPlayTime(position)
+        } else {
+          // 真实波形检测：当前位置落入某个静音段 → 启动高速掠过
+          const range = getSilenceRanges(id).find(r => position >= r[0] && position < r[1])
+          if (range) {
+            silenceFly = { id, endSec: range[1] }
+            effectiveRate = SILENCE_FLY_RATE
+            void setPlaybackRate(SILENCE_FLY_RATE)
+            setNowPlayTime(range[1])
+            startUpdateTimeout(false) // 切到高频轮询，精确捕捉段尾（已在本次处理，不再立即取一次）
+            return
+          }
         }
-
-        // 真实波形检测：当前位置是否落入某个静音段，命中则 seek 到段尾
-        const range = getSilenceRangeAt(id, position)
-        if (range) {
-          const targetSec = Math.max(range[1], position + 0.05)
-          silenceSkipHold = { id, targetTime: targetSec }
-          setNowPlayTime(targetSec)
-          void setCurrentTime(targetSec)
-          return
-        }
-      } else {
-        silenceSkipHold = null
+      } else if (silenceFly) {
+        resetSilenceFly()
       }
 
       setNowPlayTime(position)
@@ -126,21 +147,23 @@ export default () => {
     BackgroundTimer.clearInterval(updateTimeout)
     updateTimeout = null
   }
-  const startUpdateTimeout = () => {
+  const startUpdateTimeout = (immediate = true) => {
     clearUpdateTimeout()
-    // 息屏时降频轮询（2 秒）以持续记录已听进度；亮屏时按播放速率正常轮询
-    const interval = isScreenOn
-      ? 1000 / settingState.setting['player.playbackRate']
-      : 2000
+    // 静音掠过期间用高频轮询，精确捕捉段尾；否则息屏降频（2 秒）记录已听进度，亮屏按实际倍速轮询
+    const interval = silenceFly
+      ? SILENCE_FLY_POLL_MS
+      : (isScreenOn ? 1000 / effectiveRate : 2000)
     updateTimeout = BackgroundTimer.setInterval(() => {
       getCurrentTime()
     }, interval)
-    getCurrentTime()
+    if (immediate) getCurrentTime()
   }
 
   const setProgress = (time: number, maxTime?: number) => {
     if (!playerState.musicInfo.id) return
     // console.log('setProgress', time, maxTime)
+    // 用户主动 seek：若在静音掠过中，先还原正常倍速，避免 seek 后仍处于高速状态
+    if (silenceFly) resetSilenceFly(true)
     setNowPlayTime(time)
     void setCurrentTime(time)
 
@@ -166,10 +189,12 @@ export default () => {
     // prevProgressStatus = 'paused'
     // handleSetTaskBarState(playProgress.progress, prevProgressStatus)
     // clearBufferTimeout()
+    if (silenceFly) resetSilenceFly()
     clearUpdateTimeout()
   }
 
   const handleStop = () => {
+    if (silenceFly) resetSilenceFly()
     clearUpdateTimeout()
     setNowPlayTime(0)
     setMaxplayTime(0)
@@ -189,7 +214,7 @@ export default () => {
   const handleSetPlayInfo = () => {
     introSkippedId = ''
     outroSkippedId = ''
-    silenceSkipHold = null
+    if (silenceFly) resetSilenceFly()
     // restorePlayTime = playProgress.nowPlayTime
     // void setCurrentTime(playerState.progress.nowPlayTime)
     // setMaxplayTime(playProgress.maxPlayTime)
@@ -231,7 +256,16 @@ export default () => {
   // })
 
   const handleConfigUpdated: typeof global.state_event.configUpdated = (keys, settings) => {
-    if (keys.includes('player.playbackRate')) startUpdateTimeout()
+    if (keys.includes('player.playbackRate')) {
+      // 用户调整了播放倍速：若正在静音掠过，结束掠过并还原到新设定值；否则同步基准倍速
+      if (silenceFly) resetSilenceFly()
+      else effectiveRate = settingState.setting['player.playbackRate'] || 1
+      startUpdateTimeout()
+    }
+    if (keys.includes('player.skipSilence') && !settingState.setting['player.skipSilence'] && silenceFly) {
+      // 播放中关掉开关：立即还原倍速并恢复轮询
+      resetSilenceFly(true)
+    }
   }
 
   const handleScreenStateChanged: Parameters<typeof onScreenStateChange>[0] = (state) => {
