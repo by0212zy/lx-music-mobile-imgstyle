@@ -39,6 +39,13 @@ const SWITCH_WAIT_MS = 5000
 // 程序 setPage 的回声 + 手势落点），顺序与来源无法可靠分辨。唯一真相是「PagerView
 // 最终停稳的那一页」= 最后一次回调。用短防抖把连续回调收敛为一次落点提交。
 const LANDING_SETTLE_MS = 140
+// 用户纯滑动翻页后暂停自动跟随的时长：给用户浏览别处歌词的时间，避免歌词高亮/
+// layout 变化重发的 onPageSelected 立刻把页面拉回播放页（"跳回"）。超时后自动
+// 恢复跟随，平滑 setPage 回播放位置继续自动翻页。
+const BROWSE_PAUSE_MS = 5000
+// seek 锁（点击歌词/空白/导航/播放）的超时兜底：正常靠「进度追上目标页」解锁，
+// 但若 seek 失败/进度回退导致永远追不上，超时后强制解锁，杜绝页面永久不跟随。
+const SEEK_LOCK_TIMEOUT_MS = 2500
 
 interface SlideLine {
   index: number
@@ -190,15 +197,22 @@ export default memo(({ componentId }: { componentId: string }) => {
     anchorRef.current = false
   }, [])
 
-  // 用户页面锁——区分「纯浏览」与「seek」两种语义，彻底杜绝翻页后被拉回播放页。
-  //   hold=true （纯滑动翻页）：用户只是翻页看别处，并未 seek。这类锁永久生效，
-  //     自动跟随绝不因「进度追上」而把页面拉回——这正是「翻页后跳回正在播放那页」
-  //     的根因：往前翻时播放页本就大于锁定页，旧逻辑立即解锁；往后翻时进度迟早
-  //     追上也会解锁。只有用户主动再次操作（点歌词/导航/播放/切歌）覆盖锁才解除。
+  // 用户页面锁——区分「纯浏览」与「seek」两种语义。
+  //   hold=true （纯滑动翻页）：用户只是翻页看别处，并未 seek。这类锁在 BROWSE_PAUSE_MS
+  //     窗口内生效——期间自动跟随绝不能把页面拉回播放页（杜绝「翻页后跳回」），
+  //     窗口结束后自动解锁、跟随播放进度。兼顾「滑动后不立刻跳回」和「之后能自动翻页」。
   //   hold=false（seek 类操作）：等播放真正 seek 到锁定页后再恢复跟随。
-  const userPageLockRef = useRef<{ page: number, hold: boolean } | null>(null)
+  // 解锁统一由「空闲后进度 effect 轮询」处理：不再依赖单一路径，避免再次出现永久锁死。
+  const userPageLockRef = useRef<{ page: number, hold: boolean, until: number } | null>(null)
   const lockUserPage = useCallback((page: number, hold: boolean) => {
-    userPageLockRef.current = { page, hold }
+    // 两种锁都带超时兜底，绝不会永久锁死页面：
+    // - 浏览锁 hold=true：BROWSE_PAUSE_MS 后自动恢复跟随（滑动后既能浏览、也能再自动翻页）
+    // - seek 锁 hold=false：SEEK_LOCK_TIMEOUT_MS 后强制解锁（防止 seek 失败导致永久不跟随）
+    userPageLockRef.current = {
+      page,
+      hold,
+      until: Date.now() + (hold ? BROWSE_PAUSE_MS : SEEK_LOCK_TIMEOUT_MS),
+    }
   }, [])
 
   // 程序翻页守卫：记录最近一次"程序主动 setPage"的目标真实页与截止时间。
@@ -460,16 +474,17 @@ export default memo(({ componentId }: { componentId: string }) => {
     const target = pageForLine(lineIndexForTime(Math.max(nowPlayTime, progressHighRef.current)))
 
     // 用户页面锁：
-    // - hold=true 浏览锁（纯滑动翻页）：用户在手动看别的页，绝不自动解锁。
-    //   旧逻辑「进度追上锁定页就解锁」是「翻页后跳回正在播放那页」的根因——
-    //   往前翻时播放页本就 > 锁定页会立即解锁，往后翻时进度迟早追上也会解锁，
-    //   于是页面总被 setPage 拉回播放页。浏览锁只能由用户主动操作或切歌清除。
+    // - hold=true 浏览锁（纯滑动翻页）：BROWSE_PAUSE_MS 窗口内不跟随、不解锁，
+    //   页面稳稳停在你翻到的位置；窗口到期后自动解锁并恢复跟随（见下方）。
+    //   窗口而非「进度追上」作为解锁条件，既不立刻跳回，也不会永久不跟随。
     // - hold=false seek 锁：进度真正追上目标页后恢复跟随（正常 seek 场景）。
     const lock = userPageLockRef.current
     if (lock) {
-      if (lock.hold) return
-      if (target < lock.page) return
-      // seek 锁：进度追上目标页，解锁并恢复跟随
+      const expired = Date.now() >= lock.until
+      // 浏览锁：窗口内纹丝不动；到期后解锁恢复跟随。
+      if (lock.hold && !expired) return
+      // seek 锁：进度未追上目标页且未超时则继续等待；追上或超时都解锁。
+      if (!lock.hold && !expired && target < lock.page) return
       userPageLockRef.current = null
       syncModeRef.current = true
       anchorRef.current = false
