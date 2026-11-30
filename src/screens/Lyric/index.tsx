@@ -190,16 +190,15 @@ export default memo(({ componentId }: { componentId: string }) => {
     anchorRef.current = false
   }, [])
 
-  // 用户页面锁——彻底解决「点击歌词段落再瞬间翻页跳回之前页」。
-  // 用户主动点击歌词/翻页/导航后，锁定目标页。锁期间：
-  //   1) 自动跟随 effect 绝不改页；
-  //   2) onPageSelected 的非目标页回声一律忽略（PagerView 在 children 重渲染、
-  //      翻页动画中间态会发出报告「旧页」的程序性回声，这是跳回旧页的元凶）。
-  // 解锁条件不用易失效的时间窗口，而是「播放进度自然推进到锁定页或之后」——
-  // 只有内容真正跟上用户正在看的页，才把页面控制权交还给自动跟随。
-  const userPageLockRef = useRef<{ page: number } | null>(null)
-  const lockUserPage = useCallback((page: number) => {
-    userPageLockRef.current = { page }
+  // 用户页面锁——区分「纯浏览」与「seek」两种语义，彻底杜绝翻页后被拉回播放页。
+  //   hold=true （纯滑动翻页）：用户只是翻页看别处，并未 seek。这类锁永久生效，
+  //     自动跟随绝不因「进度追上」而把页面拉回——这正是「翻页后跳回正在播放那页」
+  //     的根因：往前翻时播放页本就大于锁定页，旧逻辑立即解锁；往后翻时进度迟早
+  //     追上也会解锁。只有用户主动再次操作（点歌词/导航/播放/切歌）覆盖锁才解除。
+  //   hold=false（seek 类操作）：等播放真正 seek 到锁定页后再恢复跟随。
+  const userPageLockRef = useRef<{ page: number, hold: boolean } | null>(null)
+  const lockUserPage = useCallback((page: number, hold: boolean) => {
+    userPageLockRef.current = { page, hold }
   }, [])
 
   // 程序翻页守卫：记录最近一次"程序主动 setPage"的目标真实页与截止时间。
@@ -356,8 +355,9 @@ export default memo(({ componentId }: { componentId: string }) => {
     programFlipRef.current = null
 
     if (isUser) {
-      // 用户落点：锁定，自动跟随在进度追上前不得改页
-      lockUserPage(realPage)
+      // 用户纯滑动翻页：上浏览锁（hold=true），自动跟随永久不得把页面拉回播放页。
+      // 解锁只能靠用户主动操作（点歌词/导航/播放）或切歌。
+      lockUserPage(realPage, true)
       anchorRef.current = false
       syncModeRef.current = false
     }
@@ -446,13 +446,17 @@ export default memo(({ componentId }: { componentId: string }) => {
     // 刚自动跟随翻过去的新页就不会被拉回上一页。
     const target = pageForLine(lineIndexForTime(Math.max(nowPlayTime, progressHighRef.current)))
 
-    // 用户页面锁：用户主动操作后，只有播放进度自然推进到锁定页（或之后）才交还控制权。
-    // 进度落后于锁定页时页面纹丝不动——异步 seek 的旧进度、PagerView 旧页回声都拉不回。
-    // 这比时间窗口可靠：慢网络下 seek/回声迟到多久都不会误触发回弹。
+    // 用户页面锁：
+    // - hold=true 浏览锁（纯滑动翻页）：用户在手动看别的页，绝不自动解锁。
+    //   旧逻辑「进度追上锁定页就解锁」是「翻页后跳回正在播放那页」的根因——
+    //   往前翻时播放页本就 > 锁定页会立即解锁，往后翻时进度迟早追上也会解锁，
+    //   于是页面总被 setPage 拉回播放页。浏览锁只能由用户主动操作或切歌清除。
+    // - hold=false seek 锁：进度真正追上目标页后恢复跟随（正常 seek 场景）。
     const lock = userPageLockRef.current
     if (lock) {
+      if (lock.hold) return
       if (target < lock.page) return
-      // 进度追上用户所在页：解锁并恢复跟随
+      // seek 锁：进度追上目标页，解锁并恢复跟随
       userPageLockRef.current = null
       syncModeRef.current = true
       anchorRef.current = false
@@ -587,7 +591,7 @@ export default memo(({ componentId }: { componentId: string }) => {
     cancelSwitchSeek()
     markSettle()
     // 锁定点击行所在页：紧随其后的翻页/迟到 seek/回声都不能把页面拉回这一页
-    lockUserPage(pageForLine(index))
+    lockUserPage(pageForLine(index), false)
     setSelectedLine(index)
     const time = lyricLines[index]?.time ?? 0
     markSeekProgress(time / 1000)
@@ -603,7 +607,7 @@ export default memo(({ componentId }: { componentId: string }) => {
     syncModeRef.current = true
     const next = clamp(highlightLine + 1, 0, lyricLines.length - 1)
     markSettle()
-    lockUserPage(pageForLine(next))
+    lockUserPage(pageForLine(next), false)
     setSelectedLine(next)
     const time = lyricLines[next]?.time ?? 0
     markSeekProgress(time / 1000)
@@ -622,7 +626,7 @@ export default memo(({ componentId }: { componentId: string }) => {
     if (target === pageRef.current) return
     lockNav()
     markSettle()
-    lockUserPage(target)
+    lockUserPage(target, false)
     setSelectedLine(null)
     pageRef.current = target
     setPage(target)
@@ -636,7 +640,7 @@ export default memo(({ componentId }: { componentId: string }) => {
     togglePlay()
     cancelSwitchSeek()
     markSettle()
-    lockUserPage(pageForLine(playLine))
+    lockUserPage(pageForLine(playLine), false)
     setSelectedLine(null)
     const target = clamp(pageForLine(playLine), 0, Math.max(0, realPageCount - 1))
     pageRef.current = target
