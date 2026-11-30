@@ -35,6 +35,10 @@ const USER_DRAG_WINDOW = 900
 const PROGRAM_FLIP_WINDOW = 1300
 // 切歌等待新歌词就绪的最长时间（超时后兜底定位到首页，绝不用旧歌词分页）
 const SWITCH_WAIT_MS = 5000
+// 落点收敛防抖：PagerView 一次翻页会连续发多个 onPageSelected（经过的中间页 +
+// 程序 setPage 的回声 + 手势落点），顺序与来源无法可靠分辨。唯一真相是「PagerView
+// 最终停稳的那一页」= 最后一次回调。用短防抖把连续回调收敛为一次落点提交。
+const LANDING_SETTLE_MS = 140
 
 interface SlideLine {
   index: number
@@ -304,67 +308,40 @@ export default memo(({ componentId }: { componentId: string }) => {
     else void playNext()
   }, [lockNav, cancelSwitchSeek, musicInfo.id, lyricLines])
 
-  // 记录用户真实拖拽：程序 setPage / key 重建不产生 dragging 状态，据此排除程序性事件。
-  // 用会话标志而非纯时间戳：慢速拖动（>2s）跨过时间窗口也不会被误判为程序翻页。
+  // ── 落点收敛（彻底解决翻页回弹）──────────────────────────────────────────
+  // 根因：PagerView 一次翻页会连续发多个 onPageSelected（经过的中间页 + 程序 setPage
+  // 回声 + 手势落点），来源与顺序都无法可靠分辨。旧代码把「第一个可信回调」当最终
+  // 落点并清掉手势标志，导致真正的落点回调被忽略，页面停在旧页。
+  // 对策：不管来源，先把每次回调记为「候选落点」并重置一个短防抖；PagerView 停稳
+  // 后不再有新回调，防抖触发时提交「最后一次候选」——即 PagerView 实际停留的页。
+  const pendingLandingRef = useRef<{ position: number, isUser: boolean } | null>(null)
+  const landingTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const dragIdleTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
-  const handleScrollStateChanged = useCallback(({ nativeEvent }: PageScrollStateChangedNativeEvent) => {
-    const state = nativeEvent.pageScrollState
-    if (state === 'dragging') {
-      userDragRef.current = true
-      dragAtRef.current = Date.now()
-      // 用户真实接管：立即解除程序翻页守卫，让本次拖拽的落点按正常手势处理
-      programFlipRef.current = null
-      // 用户一开始拖动就暂停自动跟随：否则播放推进的 effect 会在拖动过程中
-      // setPage 把页面拉回当前播放页，表现为"滑到下一页又弹回去"。
-      // 松手后由 handlePageSelected 根据最终落点决定是否恢复跟随。
-      syncModeRef.current = false
-      anchorRef.current = false
-      if (dragIdleTimerRef.current) {
-        clearTimeout(dragIdleTimerRef.current)
-        dragIdleTimerRef.current = null
-      }
-    } else if (state === 'idle' || state === 'settling') {
-      // 延迟清除：pageSelected 常在 idle/settling 之后紧接着到达，需让其仍读到 userDragRef
-      if (dragIdleTimerRef.current) clearTimeout(dragIdleTimerRef.current)
-      dragIdleTimerRef.current = setTimeout(() => {
-        userDragRef.current = false
-        dragIdleTimerRef.current = null
-        // 轻点/轻扫后若仍停在播放页，恢复自动跟随，避免丢失跟随；
-        // 若停在别的页则保持暂停（由 handlePageSelected 已决定），不会被拉回。
-        // 主动 seek/翻页的稳定窗口内绝不恢复，否则异步 seek 生效时会把页面拉回。
-        // 有用户页面锁时也绝不恢复——锁由进度 effect 在进度追上后才解除。
-        if (!userPageLockRef.current && Date.now() >= settleUntilRef.current && pageRef.current === pageForLine(playLineRef.current)) syncModeRef.current = true
-      }, 400)
-    }
-  }, [pageForLine])
 
-  useEffect(() => () => {
-    if (dragIdleTimerRef.current) clearTimeout(dragIdleTimerRef.current)
+  // 清掉所有在途落点/拖拽收尾：切歌重建 PagerView 时调用，
+  // 防止旧 PagerView 的迟到回调落到新歌的页面上。
+  const clearLanding = useCallback(() => {
+    pendingLandingRef.current = null
+    if (landingTimerRef.current) { clearTimeout(landingTimerRef.current); landingTimerRef.current = null }
+    if (dragIdleTimerRef.current) { clearTimeout(dragIdleTimerRef.current); dragIdleTimerRef.current = null }
   }, [])
 
-  const handlePageSelected = useCallback(({ nativeEvent }: PagerViewOnPageSelectedEvent) => {
+  const commitLanding = useCallback(() => {
+    const landing = pendingLandingRef.current
+    pendingLandingRef.current = null
+    if (!landing) return
     if (pendingSwitchRef.current) return
-    if (navLockRef.current) return
-    const position = nativeEvent.position
+    const { position, isUser } = landing
     const slide = slides[position]
     if (!slide) return
 
-    // 程序翻页守卫目标页（仅窗口内有效）
-    const flip = programFlipRef.current
-    const flipTarget = flip && Date.now() < flip.until ? flip.page : null
-    // 用户真实拖拽会话（会话标志为准，慢速拖动不误判）
-    const isUserDrag = userDragRef.current || (Date.now() - dragAtRef.current < USER_DRAG_WINDOW)
-
-    // 【关键修复】只信任「用户拖拽落点」与「程序翻页的目标页回声」两类 onPageSelected。
-    // 其余都是 PagerView 因 children/key 重渲染或翻页动画中间态发出的程序性回声，
-    // 报告的是旧页。旧代码在此无条件 pageRef=realPage/setPage(realPage)，于是刚翻过去
-    // 的新页被旧页回声拉回——这正是「点击歌词再瞬间翻页跳回之前页」的根因。
-    const trusted = isUserDrag || (flipTarget !== null && position - SENTINEL === flipTarget)
-    if (!trusted) return
-
     if (slide.sentinel) {
-      // 仅用户真实手势滑到哨兵页才切歌；程序翻页守卫下落到哨兵一律忽略
-      if (isUserDrag) requestSwitch(slide.sentinel)
+      // 停稳在哨兵页：仅用户手势才切歌，程序性落点回弹到相邻真实页
+      if (isUser) requestSwitch(slide.sentinel)
+      else {
+        const fallback = slide.sentinel === 'prev' ? SENTINEL : SENTINEL + Math.max(0, realPageCount - 1)
+        pagerRef.current?.setPage(fallback)
+      }
       dragAtRef.current = 0
       userDragRef.current = false
       programFlipRef.current = null
@@ -373,27 +350,77 @@ export default memo(({ componentId }: { componentId: string }) => {
     }
 
     const realPage = clamp(position - SENTINEL, 0, Math.max(0, realPageCount - 1))
-
-    if (flipTarget !== null) {
-      // 程序翻页窗口内只认目标页，其他一律忽略
-      if (realPage !== flipTarget) return
-      programFlipRef.current = null
-    }
-
     pageRef.current = realPage
     setPage(realPage)
     setSelectedLine(null)
+    programFlipRef.current = null
 
-    if (isUserDrag) {
-      // 用户翻页落地：锁定落点，防止异步 seek / 旧页回声把页面拉回
+    if (isUser) {
+      // 用户落点：锁定，自动跟随在进度追上前不得改页
       lockUserPage(realPage)
       anchorRef.current = false
       syncModeRef.current = false
-      dragAtRef.current = 0
-      userDragRef.current = false
     }
-    // 程序翻页（自动跟随）落地不设用户锁，syncMode 由进度 effect 管理
+    // 程序落点（自动跟随）：不设用户锁，syncMode 由进度 effect 管理
+    dragAtRef.current = 0
+    userDragRef.current = false
   }, [slides, realPageCount, requestSwitch, lockUserPage])
+
+  const scheduleLanding = useCallback((position: number) => {
+    // isUser 取「当前是否处于拖拽会话」，在回调到达时判定并固化到候选
+    const isUser = userDragRef.current || (Date.now() - dragAtRef.current < USER_DRAG_WINDOW)
+    const prevIsUser = pendingLandingRef.current?.isUser ?? false
+    pendingLandingRef.current = { position, isUser: prevIsUser || isUser }
+    if (landingTimerRef.current) clearTimeout(landingTimerRef.current)
+    landingTimerRef.current = setTimeout(() => {
+      landingTimerRef.current = null
+      commitLanding()
+    }, LANDING_SETTLE_MS)
+  }, [commitLanding])
+
+  const handleScrollStateChanged = useCallback(({ nativeEvent }: PageScrollStateChangedNativeEvent) => {
+    const state = nativeEvent.pageScrollState
+    if (state === 'dragging') {
+      userDragRef.current = true
+      dragAtRef.current = Date.now()
+      // 用户真实接管：清除程序守卫与待提交落点，本次手势落点重新计算
+      programFlipRef.current = null
+      pendingLandingRef.current = null
+      if (landingTimerRef.current) { clearTimeout(landingTimerRef.current); landingTimerRef.current = null }
+      // 拖拽期间暂停自动跟随，避免播放推进把正在滑的页拉回
+      syncModeRef.current = false
+      anchorRef.current = false
+      if (dragIdleTimerRef.current) {
+        clearTimeout(dragIdleTimerRef.current)
+        dragIdleTimerRef.current = null
+      }
+    } else if (state === 'idle' || state === 'settling') {
+      // 停稳后不再主动清 userDragRef；由落点收敛的 commitLanding 统一收尾。
+      // 这里仅兜底：若停稳后迟迟没有 onPageSelected（如轻点无明显位移），
+      // 才在 400ms 后清标志，并仅在无用户锁、已回播放页时恢复跟随。
+      if (dragIdleTimerRef.current) clearTimeout(dragIdleTimerRef.current)
+      dragIdleTimerRef.current = setTimeout(() => {
+        dragIdleTimerRef.current = null
+        // 若落点收敛定时器仍在等待，交给它处理，不抢先收尾
+        if (landingTimerRef.current != null || pendingLandingRef.current != null) return
+        userDragRef.current = false
+        if (!userPageLockRef.current && Date.now() >= settleUntilRef.current && pageRef.current === pageForLine(playLineRef.current)) syncModeRef.current = true
+      }, 400)
+    }
+  }, [pageForLine])
+
+  useEffect(() => () => {
+    if (dragIdleTimerRef.current) clearTimeout(dragIdleTimerRef.current)
+    if (landingTimerRef.current) clearTimeout(landingTimerRef.current)
+  }, [])
+
+  const handlePageSelected = useCallback(({ nativeEvent }: PagerViewOnPageSelectedEvent) => {
+    if (pendingSwitchRef.current) return
+    if (navLockRef.current) return
+    // 所有回调一律进候选收敛，不在此处落地/锁定/改 pageRef。
+    // 真正落地只发生在防抖触发的 commitLanding（PagerView 已停稳）。
+    scheduleLanding(nativeEvent.position)
+  }, [scheduleLanding])
 
   // 播放进度变化自动跟随（仅在同步模式、无切歌事务时）
   // 目标行与高亮标识符统一由 nowPlayTime 推导的 playLine 计算，二者永不脱节；
@@ -455,6 +482,7 @@ export default memo(({ componentId }: { componentId: string }) => {
     didInitRef.current = true
     positionedMusicIdRef.current = musicInfo.id
     userPageLockRef.current = null
+    clearLanding()
     // 用真实播放进度时间定位，而非 playLine（歌词刚就绪时它可能仍是 -1/0 中间态，
     // 会导致首次定位到首页、随后再跳到播放页的乱跳）。
     const lineIdx = lineIndexForTime(nowPlayTimeRef.current)
@@ -465,7 +493,7 @@ export default memo(({ componentId }: { componentId: string }) => {
     setInitialPage(target + SENTINEL)
     setPagerKey(k => k + 1)
     setPagerReady(true)
-  }, [lyricLines, realPageCount, pageForLine, lineIndexForTime, musicInfo.id])
+  }, [lyricLines, realPageCount, pageForLine, lineIndexForTime, musicInfo.id, clearLanding])
 
   // 切歌定位：musicId 变化 + 新歌词就绪后，重建 PagerView 一次性定位
   useEffect(() => {
@@ -500,6 +528,7 @@ export default memo(({ componentId }: { componentId: string }) => {
     didInitRef.current = true
     positionedMusicIdRef.current = musicInfo.id
     userPageLockRef.current = null
+    clearLanding()
     syncModeRef.current = true
     dragAtRef.current = 0
     // prev 定位到末页后必须锚定：切歌会把播放进度重置到开头，playLine 落在首页，
@@ -512,7 +541,7 @@ export default memo(({ componentId }: { componentId: string }) => {
     setInitialPage(target + SENTINEL)
     setPagerKey(k => k + 1)
     setPagerReady(true)
-  }, [musicInfo.id, musicInfo.lrc, lyricLines, realPageCount, realPages, scheduleSwitchSeek])
+  }, [musicInfo.id, musicInfo.lrc, lyricLines, realPageCount, realPages, scheduleSwitchSeek, clearLanding])
 
   // 自动播放切歌（播放器自然播放到下一首/上一首，或外部切歌）：没有经过哨兵手势，
   // pendingSwitchRef 为 null，上面的切歌定位 effect 会直接 return。此时若 lyrics/slides 已变
@@ -535,6 +564,7 @@ export default memo(({ componentId }: { componentId: string }) => {
     autoSwitchRef.current = null
     positionedMusicIdRef.current = musicInfo.id
     userPageLockRef.current = null
+    clearLanding()
     cancelSwitchSeek()
     pendingSwitchRef.current = null
     syncModeRef.current = true
@@ -547,7 +577,7 @@ export default memo(({ componentId }: { componentId: string }) => {
     setInitialPage(SENTINEL)
     setPagerKey(k => k + 1)
     setPagerReady(true)
-  }, [musicInfo.id, musicInfo.lrc, lyricLines, cancelSwitchSeek])
+  }, [musicInfo.id, musicInfo.lrc, lyricLines, cancelSwitchSeek, clearLanding])
 
   useEffect(() => {
     if (selectedLine != null && selectedLine === playLine) setSelectedLine(null)
