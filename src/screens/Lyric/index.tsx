@@ -43,9 +43,6 @@ const LANDING_SETTLE_MS = 140
 // layout 变化重发的 onPageSelected 立刻把页面拉回播放页（"跳回"）。超时后自动
 // 恢复跟随，平滑 setPage 回播放位置继续自动翻页。
 const BROWSE_PAUSE_MS = 5000
-// seek 锁（点击歌词/空白/导航/播放）的超时兜底：正常靠「进度追上目标页」解锁，
-// 但若 seek 失败/进度回退导致永远追不上，超时后强制解锁，杜绝页面永久不跟随。
-const SEEK_LOCK_TIMEOUT_MS = 2500
 
 interface SlideLine {
   index: number
@@ -182,6 +179,8 @@ export default memo(({ componentId }: { componentId: string }) => {
   // 切歌定位锚定：prev 切到末页后，播放进度往往被播放器归零（playLine=0），
   // 若不锚定，自动跟随会把页面从末页拉回第一页。锚定直到播放进度追上锚定页或用户主动操作。
   const anchorRef = useRef(false)
+  // 锚定超时兜底：防止切歌 prev 因 seek 失败导致锚定永不解除、歌词不再自动翻页
+  const anchorUntilRef = useRef(0)
   const playLineRef = useRef(playLine)
   playLineRef.current = playLine
   const musicIdRef = useRef(musicInfo.id)
@@ -190,12 +189,21 @@ export default memo(({ componentId }: { componentId: string }) => {
   // 根因：seek 是异步的，生效瞬间 playLine 会用「旧行」或「点击行」触发跟随，
   // 若用户此刻又翻了页，页面就会被拉回点击/播放的段落页。用时间窗口隔离这段混乱期。
   const settleUntilRef = useRef(0)
+  // 统一的「暂停自动跟随截止时刻」：任何用户主动操作（滑动/seek/导航）都把截止时刻
+  // 往后推，到期后 effect 无条件恢复跟随。这是「滑动后既能停住浏览、又能自动恢复翻页」的
+  // 唯一判据——绝不用「当前页恰好等于播放页」这种滑到别页后永不成立的条件（历史 bug：
+  // 导致 syncMode 永远无法恢复、歌词再也不自动翻页，多个版本一直存在）。
+  const pauseUntilRef = useRef(0)
+  const pauseFollow = useCallback((ms: number) => {
+    const until = Date.now() + ms
+    if (until > pauseUntilRef.current) pauseUntilRef.current = until
+    syncModeRef.current = false
+  }, [])
   const markSettle = useCallback(() => {
     settleUntilRef.current = Date.now() + 600
-    // 主动操作后先暂停跟随；窗口结束后由进度 effect 依据「当前页是否等于播放页」决定是否恢复
-    syncModeRef.current = false
+    pauseFollow(600)
     anchorRef.current = false
-  }, [])
+  }, [pauseFollow])
 
   // 用户页面锁——区分「纯浏览」与「seek」两种语义。
   //   hold=true （纯滑动翻页）：用户只是翻页看别处，并未 seek。这类锁在 BROWSE_PAUSE_MS
@@ -205,15 +213,14 @@ export default memo(({ componentId }: { componentId: string }) => {
   // 解锁统一由「空闲后进度 effect 轮询」处理：不再依赖单一路径，避免再次出现永久锁死。
   const userPageLockRef = useRef<{ page: number, hold: boolean, until: number } | null>(null)
   const lockUserPage = useCallback((page: number, hold: boolean) => {
-    // 两种锁都带超时兜底，绝不会永久锁死页面：
-    // - 浏览锁 hold=true：BROWSE_PAUSE_MS 后自动恢复跟随（滑动后既能浏览、也能再自动翻页）
-    // - seek 锁 hold=false：SEEK_LOCK_TIMEOUT_MS 后强制解锁（防止 seek 失败导致永久不跟随）
-    userPageLockRef.current = {
-      page,
-      hold,
-      until: Date.now() + (hold ? BROWSE_PAUSE_MS : SEEK_LOCK_TIMEOUT_MS),
-    }
-  }, [])
+    // 暂停时长分级：
+    // - 滑动浏览 hold=true：停 BROWSE_PAUSE_MS（5秒）供浏览，到期恢复跟随
+    // - seek 类 hold=false：只停一个短窗口（与 markSettle 一致），快速翻到目标页
+    // 两者都保证「到期必恢复」，绝不永久锁死。
+    const pauseMs = hold ? BROWSE_PAUSE_MS : 600
+    userPageLockRef.current = { page, hold, until: Date.now() + pauseMs }
+    pauseFollow(pauseMs)
+  }, [pauseFollow])
 
   // 程序翻页守卫：记录最近一次"程序主动 setPage"的目标真实页与截止时间。
   // PagerView 的 onPageSelected 是异步回声，在翻页动画的中间态可能报告旧页；
@@ -346,20 +353,12 @@ export default memo(({ componentId }: { componentId: string }) => {
     if (pendingSwitchRef.current) return
     const { position, isUser } = landing
 
-    // 【真正的根因修复】用户锁存在期间，绝不接受「程序性落点」。
-    // PagerView 会在歌词高亮变化、layout 变化、程序 setPage 动画中间态重发
-    // onPageSelected，报告的多是「正在播放的页」。这些回声经收敛后进入这里，
-    // 旧代码无条件 pageRef=realPage/setPage(realPage)，把用户手动翻到的页直接
-    // 覆盖回播放页——这就是「翻页后跳回正在播放那页」的真正来源。上一轮的浏览锁
-    // 只挡住了自动跟随 effect，根本挡不住这里的无条件 setPage。
-    // 用户落点（isUser=true）才是用户真实意图，正常处理并覆盖锁。
-    if (userPageLockRef.current && !isUser) return
-
     const slide = slides[position]
     if (!slide) return
 
     if (slide.sentinel) {
-      // 停稳在哨兵页：仅用户手势才切歌，程序性落点回弹到相邻真实页
+      // 停稳在哨兵页：仅用户手势才切歌，程序性落点回弹到相邻真实页。
+      // 哨兵回弹不受用户锁守卫限制，否则锁存在时会卡在空白哨兵页。
       if (isUser) requestSwitch(slide.sentinel)
       else {
         const fallback = slide.sentinel === 'prev' ? SENTINEL : SENTINEL + Math.max(0, realPageCount - 1)
@@ -372,6 +371,12 @@ export default memo(({ componentId }: { componentId: string }) => {
       return
     }
 
+    // 【防跳回】用户锁存在期间，拒绝「程序性落点」（真实页）。
+    // PagerView 在歌词高亮/layout 变化、程序 setPage 动画中间态会重发 onPageSelected
+    // 报告「正在播放的页」，经收敛后进到这里；若无条件 setPage 就会把用户手动翻到的
+    // 页覆盖回播放页。用户落点（isUser=true）才是真实意图，正常处理并覆盖锁。
+    if (userPageLockRef.current && !isUser) return
+
     const realPage = clamp(position - SENTINEL, 0, Math.max(0, realPageCount - 1))
     pageRef.current = realPage
     setPage(realPage)
@@ -379,8 +384,8 @@ export default memo(({ componentId }: { componentId: string }) => {
     programFlipRef.current = null
 
     if (isUser) {
-      // 用户纯滑动翻页：上浏览锁（hold=true），自动跟随永久不得把页面拉回播放页。
-      // 解锁只能靠用户主动操作（点歌词/导航/播放）或切歌。
+      // 用户纯滑动翻页：上浏览锁（hold=true），暂停期（5秒）内自动跟随不得把页面
+      // 拉回播放页；到期后由进度 effect 自动解锁恢复跟随（滑动后仍能自动翻页）。
       lockUserPage(realPage, true)
       anchorRef.current = false
       syncModeRef.current = false
@@ -414,8 +419,9 @@ export default memo(({ componentId }: { componentId: string }) => {
       programFlipRef.current = null
       pendingLandingRef.current = null
       if (landingTimerRef.current) { clearTimeout(landingTimerRef.current); landingTimerRef.current = null }
-      // 拖拽期间暂停自动跟随，避免播放推进把正在滑的页拉回
-      syncModeRef.current = false
+      // 拖拽期间暂停自动跟随，避免播放推进把正在滑的页拉回。
+      // 推进统一暂停截止：松手后至少停 BROWSE_PAUSE_MS 供浏览，到期 effect 必恢复跟随。
+      pauseFollow(BROWSE_PAUSE_MS)
       anchorRef.current = false
       if (dragIdleTimerRef.current) {
         clearTimeout(dragIdleTimerRef.current)
@@ -431,10 +437,11 @@ export default memo(({ componentId }: { componentId: string }) => {
         // 若落点收敛定时器仍在等待，交给它处理，不抢先收尾
         if (landingTimerRef.current != null || pendingLandingRef.current != null) return
         userDragRef.current = false
-        if (!userPageLockRef.current && Date.now() >= settleUntilRef.current && pageRef.current === pageForLine(playLineRef.current)) syncModeRef.current = true
+        // 跟随恢复统一由进度 effect 按 pauseUntilRef 到期判断，此处不再用
+        // 「当前页恰好等于播放页」这个永不成立的条件（历史不自动翻页的元凶）。
       }, 400)
     }
-  }, [pageForLine])
+  }, [pauseFollow])
 
   useEffect(() => () => {
     if (dragIdleTimerRef.current) clearTimeout(dragIdleTimerRef.current)
@@ -473,32 +480,19 @@ export default memo(({ componentId }: { componentId: string }) => {
     // 刚自动跟随翻过去的新页就不会被拉回上一页。
     const target = pageForLine(lineIndexForTime(Math.max(nowPlayTime, progressHighRef.current)))
 
-    // 用户页面锁：
-    // - hold=true 浏览锁（纯滑动翻页）：BROWSE_PAUSE_MS 窗口内不跟随、不解锁，
-    //   页面稳稳停在你翻到的位置；窗口到期后自动解锁并恢复跟随（见下方）。
-    //   窗口而非「进度追上」作为解锁条件，既不立刻跳回，也不会永久不跟随。
-    // - hold=false seek 锁：进度真正追上目标页后恢复跟随（正常 seek 场景）。
-    const lock = userPageLockRef.current
-    if (lock) {
-      const expired = Date.now() >= lock.until
-      // 浏览锁：窗口内纹丝不动；到期后解锁恢复跟随。
-      if (lock.hold && !expired) return
-      // seek 锁：进度未追上目标页且未超时则继续等待；追上或超时都解锁。
-      if (!lock.hold && !expired && target < lock.page) return
-      userPageLockRef.current = null
-      syncModeRef.current = true
-      anchorRef.current = false
-    }
+    // 【统一暂停判据】用户滑动/seek/导航后，暂停自动跟随到 pauseUntilRef.current。
+    // 到期无条件恢复跟随，不再用「target === pageRef（播放页恰好等于当前页）」作为
+    // 恢复条件——那正是历史版本「滑到别页后歌词再也不自动翻页」的根因：滑到别页后
+    // 两者永远不等，syncMode 永久卡在 false。
+    if (Date.now() < pauseUntilRef.current) return
+    if (userPageLockRef.current) userPageLockRef.current = null
+    if (!syncModeRef.current) syncModeRef.current = true
 
     if (anchorRef.current) {
-      // 锚定中：只有播放进度真正推进到锚定页，才解除锚定恢复跟随；
-      // 否则忽略中间态进度（切歌后常被重置为 0，在首页），页面稳稳停在锚定页。
-      if (target === pageRef.current) anchorRef.current = false
+      // 锚定中（切歌 prev 停末页）：进度追上锚定页、或超时兜底后解除锚定恢复跟随。
+      // 超时兜底防止 seek 失败时锚定永久卡住、歌词不再自动翻页。
+      if (target === pageRef.current || Date.now() >= anchorUntilRef.current) anchorRef.current = false
       else return
-    }
-    if (!syncModeRef.current) {
-      if (target === pageRef.current) syncModeRef.current = true
-      return
     }
     if (target === pageRef.current) return
     pageRef.current = target
@@ -567,6 +561,7 @@ export default memo(({ componentId }: { componentId: string }) => {
     // 自动跟随会据此把页面拉回第一页。锚定后页面停在末页，直到进度追上或用户操作。
     // next 定位首页与「从头播放」一致，无需锚定。
     anchorRef.current = sw.dir === 'prev'
+    anchorUntilRef.current = Date.now() + SWITCH_WAIT_MS
     setSelectedLine(null)
     pageRef.current = target
     setPage(target)
