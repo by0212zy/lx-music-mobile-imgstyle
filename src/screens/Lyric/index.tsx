@@ -331,6 +331,16 @@ export default memo(({ componentId }: { componentId: string }) => {
     if (!landing) return
     if (pendingSwitchRef.current) return
     const { position, isUser } = landing
+
+    // 【真正的根因修复】用户锁存在期间，绝不接受「程序性落点」。
+    // PagerView 会在歌词高亮变化、layout 变化、程序 setPage 动画中间态重发
+    // onPageSelected，报告的多是「正在播放的页」。这些回声经收敛后进入这里，
+    // 旧代码无条件 pageRef=realPage/setPage(realPage)，把用户手动翻到的页直接
+    // 覆盖回播放页——这就是「翻页后跳回正在播放那页」的真正来源。上一轮的浏览锁
+    // 只挡住了自动跟随 effect，根本挡不住这里的无条件 setPage。
+    // 用户落点（isUser=true）才是用户真实意图，正常处理并覆盖锁。
+    if (userPageLockRef.current && !isUser) return
+
     const slide = slides[position]
     if (!slide) return
 
@@ -369,8 +379,11 @@ export default memo(({ componentId }: { componentId: string }) => {
   const scheduleLanding = useCallback((position: number) => {
     // isUser 取「当前是否处于拖拽会话」，在回调到达时判定并固化到候选
     const isUser = userDragRef.current || (Date.now() - dragAtRef.current < USER_DRAG_WINDOW)
-    const prevIsUser = pendingLandingRef.current?.isUser ?? false
-    pendingLandingRef.current = { position, isUser: prevIsUser || isUser }
+    const prev = pendingLandingRef.current
+    // 收敛窗口内一旦出现用户落点，后续到达的程序回声（isUser=false）不得覆盖它的位置，
+    // 否则最后一次回调若是报告播放页的回声，就会把落点替换成播放页。
+    if (prev?.isUser && !isUser) return
+    pendingLandingRef.current = { position, isUser: (prev?.isUser ?? false) || isUser }
     if (landingTimerRef.current) clearTimeout(landingTimerRef.current)
     landingTimerRef.current = setTimeout(() => {
       landingTimerRef.current = null
