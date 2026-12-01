@@ -39,10 +39,6 @@ const SWITCH_WAIT_MS = 5000
 // 程序 setPage 的回声 + 手势落点），顺序与来源无法可靠分辨。唯一真相是「PagerView
 // 最终停稳的那一页」= 最后一次回调。用短防抖把连续回调收敛为一次落点提交。
 const LANDING_SETTLE_MS = 140
-// 用户纯滑动翻页后暂停自动跟随的时长：给用户浏览别处歌词的时间，避免歌词高亮/
-// layout 变化重发的 onPageSelected 立刻把页面拉回播放页（"跳回"）。超时后自动
-// 恢复跟随，平滑 setPage 回播放位置继续自动翻页。
-const BROWSE_PAUSE_MS = 5000
 
 interface SlideLine {
   index: number
@@ -189,52 +185,37 @@ export default memo(({ componentId }: { componentId: string }) => {
   // 根因：seek 是异步的，生效瞬间 playLine 会用「旧行」或「点击行」触发跟随，
   // 若用户此刻又翻了页，页面就会被拉回点击/播放的段落页。用时间窗口隔离这段混乱期。
   const settleUntilRef = useRef(0)
-  // 统一的「暂停自动跟随截止时刻」：任何用户主动操作（滑动/seek/导航）都把截止时刻
-  // 往后推，到期后 effect 无条件恢复跟随。这是「滑动后既能停住浏览、又能自动恢复翻页」的
-  // 唯一判据——绝不用「当前页恰好等于播放页」这种滑到别页后永不成立的条件（历史 bug：
-  // 导致 syncMode 永远无法恢复、歌词再也不自动翻页，多个版本一直存在）。
-  const pauseUntilRef = useRef(0)
-  // 恢复跟随的独立定时器 + 函数引用。
-  // 根因：旧逻辑把「恢复跟随」完全挂在依赖 nowPlayTime 的进度 effect 上，而
-  // useProgress 只在 playProgressChanged 事件到达时更新——暂停播放或进度轮询停顿时
-  // 该事件不触发，effect 根本不会被唤醒，暂停到期后也永远无法恢复跟随，表现为
-  // 「滑动后歌词再也不自动翻页」。改为每次暂停显式启动一个定时器，到点主动、
-  // 无条件恢复，彻底不依赖进度事件。
-  const resumeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
-  const resumeFollowRef = useRef<() => void>(() => {})
-  const pauseFollow = useCallback((ms: number) => {
-    const until = Date.now() + ms
-    if (until > pauseUntilRef.current) pauseUntilRef.current = until
-    syncModeRef.current = false
-    // 每次暂停重排恢复定时器：以最后一次操作的截止时间为准
-    if (resumeTimerRef.current) clearTimeout(resumeTimerRef.current)
-    resumeTimerRef.current = setTimeout(() => {
-      resumeTimerRef.current = null
-      resumeFollowRef.current()
-    }, ms)
-  }, [])
+  // seek 类操作（点歌词/空白/导航/播放）后的稳定窗口：窗口内自动跟随完全不干预，
+  // 等待异步 seek 生效、页面稳定，避免旧进度把页面拉回。用 settleUntilRef 一个截止时刻即可。
   const markSettle = useCallback(() => {
     settleUntilRef.current = Date.now() + 600
-    pauseFollow(600)
     anchorRef.current = false
-  }, [pauseFollow])
+  }, [])
 
-  // 用户页面锁——区分「纯浏览」与「seek」两种语义。
-  //   hold=true （纯滑动翻页）：用户只是翻页看别处，并未 seek。这类锁在 BROWSE_PAUSE_MS
-  //     窗口内生效——期间自动跟随绝不能把页面拉回播放页（杜绝「翻页后跳回」），
-  //     窗口结束后自动解锁、跟随播放进度。兼顾「滑动后不立刻跳回」和「之后能自动翻页」。
-  //   hold=false（seek 类操作）：等播放真正 seek 到锁定页后再恢复跟随。
-  // 解锁统一由「空闲后进度 effect 轮询」处理：不再依赖单一路径，避免再次出现永久锁死。
-  const userPageLockRef = useRef<{ page: number, hold: boolean, until: number } | null>(null)
+  // ── 用户浏览锁：忠实实现「停在我滑到的页，播放到我滑到的页才跟随」──────────
+  // 用户纯滑动翻页到某页 P 后（hold=true），记录锁定页与该页的歌词行范围
+  // [startLine, endLine]。解锁规则只有一条：播放进度真正推进并落进该行范围内时
+  // 才解锁跟随。
+  //   · 往后翻看后面的歌词：播放从后方追上来 → 进入 P 行范围时解锁，之后正常跟随 ✓
+  //   · 往前翻回看已播内容：播放已越过 P 行范围，永远不会再进入 → 保持停在 P ✓
+  //     （符合用户「停在我滑到的页」；想恢复跟随时点歌词/导航/播放按钮即可清锁）
+  // 绝不用「超时」「当前页等于播放页」这类判据——前者会突兀跳回播放页，后者
+  // 滑到别页后永不成立导致永久不跟随。
+  // hold=false 的 seek 类操作不设浏览锁（只靠 markSettle 的短稳定窗口），
+  // 因为 seek 本身就是把播放挪到目标位置，理应正常跟随。
+  const userPageLockRef = useRef<{ startLine: number, endLine: number } | null>(null)
   const lockUserPage = useCallback((page: number, hold: boolean) => {
-    // 暂停时长分级：
-    // - 滑动浏览 hold=true：停 BROWSE_PAUSE_MS（5秒）供浏览，到期恢复跟随
-    // - seek 类 hold=false：只停一个短窗口（与 markSettle 一致），快速翻到目标页
-    // 两者都保证「到期必恢复」，绝不永久锁死。
-    const pauseMs = hold ? BROWSE_PAUSE_MS : 600
-    userPageLockRef.current = { page, hold, until: Date.now() + pauseMs }
-    pauseFollow(pauseMs)
-  }, [pauseFollow])
+    if (!hold) {
+      userPageLockRef.current = null
+      return
+    }
+    const p = realPages[page]
+    userPageLockRef.current = p?.lines.length
+      ? { startLine: p.start, endLine: p.start + p.lines.length - 1 }
+      : null
+    syncModeRef.current = false
+    anchorRef.current = false
+  }, [realPages])
 
   // 程序翻页守卫：记录最近一次"程序主动 setPage"的目标真实页与截止时间。
   // PagerView 的 onPageSelected 是异步回声，在翻页动画的中间态可能报告旧页；
@@ -245,43 +226,6 @@ export default memo(({ componentId }: { componentId: string }) => {
     programFlipRef.current = { page, until: Date.now() + PROGRAM_FLIP_WINDOW }
     pagerRef.current?.setPage(page + SENTINEL)
   }, [])
-
-  // 恢复跟随：由 pauseFollow 启动的独立定时器到期时调用，不依赖进度事件。
-  // 主动清掉所有可能卡住跟随的状态，并把页面拉回当前播放所在页，恢复自动翻页。
-  const resumeFollow = useCallback(() => {
-    if (!didInitRef.current) return
-    if (pendingSwitchRef.current) return
-    if (positionedMusicIdRef.current !== musicIdRef.current) return
-    // 用户仍在拖拽：不能打断手势，但必须重排定时器重试，绝不能就此放弃——
-    // 否则恰好卡在拖拽未结束时到期，跟随就永远恢复不了（又是永久不翻页）。
-    if (userDragRef.current) {
-      resumeTimerRef.current = setTimeout(() => {
-        resumeTimerRef.current = null
-        resumeFollowRef.current()
-      }, 300)
-      return
-    }
-    // 无条件清除所有暂停/锁状态，确保跟随通道彻底打开
-    pauseUntilRef.current = 0
-    userPageLockRef.current = null
-    settleUntilRef.current = 0
-    anchorRef.current = false
-    syncModeRef.current = true
-    // 用真实进度定位到播放页并翻过去
-    if (progressHighMusicIdRef.current !== musicIdRef.current) {
-      progressHighRef.current = nowPlayTimeRef.current
-      progressHighMusicIdRef.current = musicIdRef.current
-    }
-    const target = clamp(
-      pageForLine(lineIndexForTime(Math.max(nowPlayTimeRef.current, progressHighRef.current))),
-      0,
-      Math.max(0, realPageCount - 1),
-    )
-    pageRef.current = target
-    setPage(target)
-    programmaticSetPage(target)
-  }, [pageForLine, lineIndexForTime, realPageCount, programmaticSetPage])
-  resumeFollowRef.current = resumeFollow
 
   // 进度高水位：本曲已确认到达的最大播放时间（秒）。
   // 根因：nowPlayTime 来自每 ~1s 的异步 getPosition() 轮询。点击歌词/空白区/翻页会先
@@ -395,8 +339,6 @@ export default memo(({ componentId }: { componentId: string }) => {
     pendingLandingRef.current = null
     if (landingTimerRef.current) { clearTimeout(landingTimerRef.current); landingTimerRef.current = null }
     if (dragIdleTimerRef.current) { clearTimeout(dragIdleTimerRef.current); dragIdleTimerRef.current = null }
-    // 切歌重建 PagerView 时取消在途的恢复定时器，避免旧歌的定时器到点后拉回新歌页面
-    if (resumeTimerRef.current) { clearTimeout(resumeTimerRef.current); resumeTimerRef.current = null }
   }, [])
 
   const commitLanding = useCallback(() => {
@@ -437,8 +379,8 @@ export default memo(({ componentId }: { componentId: string }) => {
     programFlipRef.current = null
 
     if (isUser) {
-      // 用户纯滑动翻页：上浏览锁（hold=true），暂停期（5秒）内自动跟随不得把页面
-      // 拉回播放页；到期后由进度 effect 自动解锁恢复跟随（滑动后仍能自动翻页）。
+      // 用户纯滑动翻页：上浏览锁（hold=true），页面停在用户翻到的页。
+      // 只有播放进度真正追进该页歌词行范围时才解锁跟随——不跳回、不靠超时。
       lockUserPage(realPage, true)
       anchorRef.current = false
       syncModeRef.current = false
@@ -473,8 +415,8 @@ export default memo(({ componentId }: { componentId: string }) => {
       pendingLandingRef.current = null
       if (landingTimerRef.current) { clearTimeout(landingTimerRef.current); landingTimerRef.current = null }
       // 拖拽期间暂停自动跟随，避免播放推进把正在滑的页拉回。
-      // 推进统一暂停截止：松手后至少停 BROWSE_PAUSE_MS 供浏览，到期 effect 必恢复跟随。
-      pauseFollow(BROWSE_PAUSE_MS)
+      // 松手落点由 commitLanding 上浏览锁；跟随是否恢复完全取决于播放进度是否
+      // 追进锁定页范围，不设超时、不用定时器。
       anchorRef.current = false
       if (dragIdleTimerRef.current) {
         clearTimeout(dragIdleTimerRef.current)
@@ -490,17 +432,15 @@ export default memo(({ componentId }: { componentId: string }) => {
         // 若落点收敛定时器仍在等待，交给它处理，不抢先收尾
         if (landingTimerRef.current != null || pendingLandingRef.current != null) return
         userDragRef.current = false
-        // 跟随恢复由 pauseFollow 启动的独立定时器（resumeFollow）负责，完全不依赖
-        // 进度事件——否则暂停播放时进度不变，effect 永不触发，出现「滑动后不跟随」。
-        // 若恰好有重试定时器在等 userDragRef 清空，这里清掉后它下一轮即可恢复。
+        // 跟随是否恢复完全由自动跟随 effect 按「播放进度是否进入锁定页范围」判定，
+        // 不靠定时器、也不靠进度是否变化的假设。
       }, 400)
     }
-  }, [pauseFollow])
+  }, [])
 
   useEffect(() => () => {
     if (dragIdleTimerRef.current) clearTimeout(dragIdleTimerRef.current)
     if (landingTimerRef.current) clearTimeout(landingTimerRef.current)
-    if (resumeTimerRef.current) clearTimeout(resumeTimerRef.current)
   }, [])
 
   const handlePageSelected = useCallback(({ nativeEvent }: PagerViewOnPageSelectedEvent) => {
@@ -535,12 +475,20 @@ export default memo(({ componentId }: { componentId: string }) => {
     // 刚自动跟随翻过去的新页就不会被拉回上一页。
     const target = pageForLine(lineIndexForTime(Math.max(nowPlayTime, progressHighRef.current)))
 
-    // 【统一暂停判据】用户滑动/seek/导航后，暂停自动跟随到 pauseUntilRef.current。
-    // 到期无条件恢复跟随，不再用「target === pageRef（播放页恰好等于当前页）」作为
-    // 恢复条件——那正是历史版本「滑到别页后歌词再也不自动翻页」的根因：滑到别页后
-    // 两者永远不等，syncMode 永久卡在 false。
-    if (Date.now() < pauseUntilRef.current) return
-    if (userPageLockRef.current) userPageLockRef.current = null
+    // 【用户浏览锁】忠实实现「停在我滑到的页，播放到我滑到的页才跟随」。
+    // 纯滑动翻页后锁住 { startLine, endLine }；只有播放行真正进入该范围才解锁跟随。
+    //   · 往后翻（看后面的歌词）：播放从后方追上来 → 进入范围时解锁，随后正常跟随；
+    //   · 往前翻（回看已播内容）：播放已越过该范围，永远不会再进入 → 保持停在回看页，
+    //     符合用户「停在我滑到的页」。想恢复跟随可点歌词/导航/播放按钮清锁。
+    // 播放行用真实进度算（不用高水位），确保回看时不会被旧高水位误判成已追上。
+    const lock = userPageLockRef.current
+    if (lock) {
+      const playLineNow = lineIndexForTime(Math.max(nowPlayTime, 0))
+      if (playLineNow < lock.startLine || playLineNow > lock.endLine) return
+      // 播放进度已进入锁定页范围：解锁并恢复跟随
+      userPageLockRef.current = null
+      syncModeRef.current = true
+    }
     if (!syncModeRef.current) syncModeRef.current = true
 
     if (anchorRef.current) {
