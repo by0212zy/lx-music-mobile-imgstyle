@@ -192,6 +192,15 @@ export default memo(({ componentId }: { componentId: string }) => {
     anchorRef.current = false
   }, [])
 
+  // 点击歌词段落 seek 回声守卫：
+  // 点击段落会 setProgress → playLine 变化 → 高亮/layout 变化 → PagerView 重发
+  // onPageSelected 报告「点击所在页」。若此时用户紧接着滑动，这个程序回声会落在
+  // 拖拽会话内被误判为 isUser，进而在落点收敛里覆盖真实滑动落点，表现为
+  // 「点段落再立即滑页，必然弹回点击段落后」。此处记录点击目标页，窗口内
+  // 精确忽略「报告点击页」的回声；用户滑到其它页的落点不受影响。
+  // 用户落点提交（commitLanding）后即清除，避免影响随后滑回点击页的操作。
+  const seekEchoGuardRef = useRef<{ page: number, until: number } | null>(null)
+
   // ── 用户浏览锁：忠实实现「停在我滑到的页，播放到我滑到的页才跟随」──────────
   // 用户纯滑动翻页到某页 P 后（hold=true），记录锁定页与该页的歌词行范围
   // [startLine, endLine]。解锁规则只有一条：播放进度真正推进并落进该行范围内时
@@ -446,6 +455,12 @@ export default memo(({ componentId }: { componentId: string }) => {
   const handlePageSelected = useCallback(({ nativeEvent }: PagerViewOnPageSelectedEvent) => {
     if (pendingSwitchRef.current) return
     if (navLockRef.current) return
+    // 点击歌词段落后的 seek 回声：PagerView 因高亮/layout 变化重发 onPageSelected
+    // 报告点击所在页。若不拦，它会在用户滑动的拖拽会话里被当成 isUser 落点，
+    // 覆盖真实滑动目标，从而弹回点击页。点击本身已用 setProgress 完成定位，
+    // 不需要这个回声再落地，故窗口内一律忽略「报告点击页」的回调。
+    const guard = seekEchoGuardRef.current
+    if (guard && Date.now() < guard.until && nativeEvent.position === guard.page + SENTINEL) return
     // 所有回调一律进候选收敛，不在此处落地/锁定/改 pageRef。
     // 真正落地只发生在防抖触发的 commitLanding（PagerView 已停稳）。
     scheduleLanding(nativeEvent.position)
@@ -616,8 +631,12 @@ export default memo(({ componentId }: { componentId: string }) => {
   const handleLinePress = useCallback((index: number) => {
     cancelSwitchSeek()
     markSettle()
+    const clickedPage = pageForLine(index)
+    // 立起回声守卫：窗口内忽略「报告点击页」的 PagerView 程序回声，
+    // 否则点段落再立即滑页时，回声会把落点覆盖回点击页。
+    seekEchoGuardRef.current = { page: clickedPage, until: Date.now() + 700 }
     // 锁定点击行所在页：紧随其后的翻页/迟到 seek/回声都不能把页面拉回这一页
-    lockUserPage(pageForLine(index), false)
+    lockUserPage(clickedPage, false)
     setSelectedLine(index)
     const time = lyricLines[index]?.time ?? 0
     markSeekProgress(time / 1000)
