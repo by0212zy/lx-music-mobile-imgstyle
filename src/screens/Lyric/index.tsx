@@ -28,9 +28,10 @@ import { createStyle } from '@/utils/tools'
 const clamp = (value: number, min: number, max: number) => Math.min(max, Math.max(min, value))
 const SENTINEL = 1
 const NAV_LOCK_MS = 450
-// 用户拖拽后多久内的 pageSelected 视为真实手势（仅作 fallback；主判据是 dragging 状态会话标志）。
-// 收紧到 900ms：过长会让"程序 setPage 的异步回声"被误判为用户手势，从而用旧页覆盖 pageRef。
-const USER_DRAG_WINDOW = 900
+// 用户手势只认「拖拽会话标志」userDragRef，绝不用时间窗口推断。
+// 旧逻辑用 dragAtRef < 900ms 兜底，会把「点击 seek 后异步生效的程序回声」误判成用户手势，
+// 使其在落点收敛里覆盖真实滑动落点，表现为「点段落再立即滑页必然弹回点击页」。
+// 程序回声发生在拖拽会话之外，userDragRef 为 false，天然被识别为程序落点。
 // 程序 setPage 后守卫窗口：窗口内的 onPageSelected 只认目标真实页，其余（旧页/中间态/哨兵）一律忽略。
 const PROGRAM_FLIP_WINDOW = 1300
 // 切歌等待新歌词就绪的最长时间（超时后兜底定位到首页，绝不用旧歌词分页）
@@ -353,6 +354,8 @@ export default memo(({ componentId }: { componentId: string }) => {
   const commitLanding = useCallback(() => {
     const landing = pendingLandingRef.current
     pendingLandingRef.current = null
+    // 用户落点已确定：立即清除点击 seek 回声守卫，之后播放推进/自动跟随回到这一页不再被拦。
+    seekEchoGuardRef.current = null
     if (!landing) return
     if (pendingSwitchRef.current) return
     const { position, isUser } = landing
@@ -400,8 +403,10 @@ export default memo(({ componentId }: { componentId: string }) => {
   }, [slides, realPageCount, requestSwitch, lockUserPage])
 
   const scheduleLanding = useCallback((position: number) => {
-    // isUser 取「当前是否处于拖拽会话」，在回调到达时判定并固化到候选
-    const isUser = userDragRef.current || (Date.now() - dragAtRef.current < USER_DRAG_WINDOW)
+    // isUser 只认「当前是否处于真实拖拽会话」，绝不用时间窗口推断。
+    // 时间窗口兜底会把「点击 seek 生效后的程序回声」误判成用户手势，覆盖真实滑动
+    // 落点并把用户锁建到点击页，表现为「点段落再立即滑页必然弹回点击页」。
+    const isUser = userDragRef.current
     const prev = pendingLandingRef.current
     // 收敛窗口内一旦出现用户落点，后续到达的程序回声（isUser=false）不得覆盖它的位置，
     // 否则最后一次回调若是报告播放页的回声，就会把落点替换成播放页。
@@ -419,7 +424,11 @@ export default memo(({ componentId }: { componentId: string }) => {
     if (state === 'dragging') {
       userDragRef.current = true
       dragAtRef.current = Date.now()
-      // 用户真实接管：清除程序守卫与待提交落点，本次手势落点重新计算
+      // 用户真实接管：立刻作废点击 seek 的回声守卫与静默窗口，实现 0 延迟跟手。
+      // 否则窗口内"报告点击页"的程序回声会被守卫吞掉，或静默窗口让手势落点迟迟不跟随。
+      seekEchoGuardRef.current = null
+      settleUntilRef.current = 0
+      // 清除程序守卫与待提交落点，本次手势落点重新计算
       programFlipRef.current = null
       pendingLandingRef.current = null
       if (landingTimerRef.current) { clearTimeout(landingTimerRef.current); landingTimerRef.current = null }
