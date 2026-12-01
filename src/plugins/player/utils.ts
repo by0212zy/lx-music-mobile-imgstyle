@@ -264,20 +264,25 @@ export const updateOptions = async(options = {
     Capability.SkipToPrevious,
   ],
 
+  // 通知栏展开态按钮：与主流音乐 App（MusicFree 等）一致的标准媒体布局——
+  // 上一首 / 播放暂停 / 下一首。去掉原来的 Stop（停止）按钮：它会夹在播放键和
+  // 下一首之间，布局怪异且主流音乐通知都不放停止键（滑掉通知即可停止）。
+  // 注意：这里的 capabilities 只控制「通知上显示哪些按钮」，不影响播放器全局
+  // capabilities（下方保留 Stop/RemoteStop 等），滑掉通知停止的逻辑也不受影响。
   notificationCapabilities: [
     Capability.Play,
     Capability.Pause,
-    Capability.Stop,
     Capability.SkipToNext,
     Capability.SkipToPrevious,
   ],
 
-  // // An array of capabilities that will show up when the notification is in the compact form on Android
+  // 通知收起态（小卡片）显示三键：上一首 / 播放暂停 / 下一首（MusicFree 风格）。
+  // 去掉了原来的 Stop，避免小卡片里出现停止键导致布局不协调。
   compactCapabilities: [
     Capability.Play,
     Capability.Pause,
-    Capability.Stop,
     Capability.SkipToNext,
+    Capability.SkipToPrevious,
   ],
 
   // Icons for the notification on Android (if you don't like the default ones)
