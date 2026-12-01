@@ -1,5 +1,5 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { View, TouchableOpacity, TouchableWithoutFeedback, StatusBar as RNStatusBar, type LayoutChangeEvent } from 'react-native'
+import { View, TouchableOpacity, StatusBar as RNStatusBar, type LayoutChangeEvent } from 'react-native'
 import PagerView, {
   type PagerViewOnPageSelectedEvent,
   type PageScrollStateChangedNativeEvent,
@@ -624,22 +624,6 @@ export default memo(({ componentId }: { componentId: string }) => {
     global.app_event.setProgress(time / 1000)
   }, [lyricLines, cancelSwitchSeek, markSettle, markSeekProgress, pageForLine, lockUserPage])
 
-  // 点击歌词页空白区域：切换到下一段（高亮行的下一行）播放。
-  // 歌词行自身的 TouchableOpacity 会优先响应点击，因此只有点到没有文字的空白处才会走到这里。
-  const handleBlankPress = useCallback(() => {
-    if (!lyricLines.length) return
-    cancelSwitchSeek()
-    anchorRef.current = false
-    syncModeRef.current = true
-    const next = clamp(highlightLine + 1, 0, lyricLines.length - 1)
-    markSettle()
-    lockUserPage(pageForLine(next), false)
-    setSelectedLine(next)
-    const time = lyricLines[next]?.time ?? 0
-    markSeekProgress(time / 1000)
-    global.app_event.setProgress(time / 1000)
-  }, [lyricLines, highlightLine, cancelSwitchSeek, markSettle, markSeekProgress, pageForLine, lockUserPage])
-
   const goPage = useCallback((delta: number) => {
     if (navLockRef.current) return
     if (pendingSwitchRef.current) return
@@ -675,40 +659,41 @@ export default memo(({ componentId }: { componentId: string }) => {
   }, [pageForLine, playLine, realPageCount, cancelSwitchSeek, markSettle, programmaticSetPage, lockUserPage])
 
   const renderPage = (slide: Slide) => (
-    <TouchableWithoutFeedback key={slide.key} onPress={handleBlankPress} disabled={!!slide.sentinel}>
-      <View style={{ ...styles.page, height: contentHeight }} collapsable={false}>
-        {
-          slide.sentinel
-            ? <Text size={16} color="#8E86A8" style={styles.emptyText}>{slide.sentinel === 'prev' ? '滑动切换上一首' : '滑动切换下一首'}</Text>
-            : slide.lines.length
-              ? slide.lines.map(({ index, text }) => {
-                const active = index === highlightLine
-                return (
-                  <TouchableOpacity
-                    style={{ ...styles.lineRow, marginBottom: rowGap }}
-                    activeOpacity={0.7}
-                    key={index}
-                    onPress={() => { handleLinePress(index) }}
-                  >
-                    {/* 标识符用行容器左边框实现，高度天然等于整段文字含任意折行，直角不圆角 */}
-                    <View style={active ? styles.activeBar : styles.inactiveBar}>
-                      <Text
-                        size={fontSize}
-                        style={{
-                          ...styles.lineText,
-                          lineHeight: textLineHeight,
-                          color: active ? '#FFB300' : '#EDEAF5',
-                          fontWeight: String(fontWeight) as 'normal' | 'bold' | '400' | '500' | '600' | '700' | '800' | '900',
-                        }}
-                      >{text}</Text>
-                    </View>
-                  </TouchableOpacity>
-                )
-              })
-              : <Text size={16} color="#8E86A8" style={styles.emptyText}>暂无歌词</Text>
-        }
-      </View>
-    </TouchableWithoutFeedback>
+    <View key={slide.key} style={{ ...styles.page, height: contentHeight }} collapsable={false}>
+      {
+        slide.sentinel
+          ? <Text size={16} color="#8E86A8" style={styles.emptyText}>{slide.sentinel === 'prev' ? '滑动切换上一首' : '滑动切换下一首'}</Text>
+          : slide.lines.length
+            ? slide.lines.map(({ index, text }) => {
+              const active = index === highlightLine
+              return (
+                <TouchableOpacity
+                  // 段落间距用 paddingBottom 而非 marginBottom：padding 属于本行点击区域，
+                  // 点击间距=点击本行；若是 margin（外边距）则会穿透到页面空白处，
+                  // 被误当成「点空白跳下一段」。视觉间距不变，但点击不再落到空白。
+                  style={{ ...styles.lineRow, paddingBottom: rowGap }}
+                  activeOpacity={0.7}
+                  key={index}
+                  onPress={() => { handleLinePress(index) }}
+                >
+                  {/* 标识符用行容器左边框实现，高度天然等于整段文字含任意折行，直角不圆角 */}
+                  <View style={active ? styles.activeBar : styles.inactiveBar}>
+                    <Text
+                      size={fontSize}
+                      style={{
+                        ...styles.lineText,
+                        lineHeight: textLineHeight,
+                        color: active ? '#FFB300' : '#EDEAF5',
+                        fontWeight: String(fontWeight) as 'normal' | 'bold' | '400' | '500' | '600' | '700' | '800' | '900',
+                      }}
+                    >{text}</Text>
+                  </View>
+                </TouchableOpacity>
+              )
+            })
+            : <Text size={16} color="#8E86A8" style={styles.emptyText}>暂无歌词</Text>
+      }
+    </View>
   )
 
   return (
