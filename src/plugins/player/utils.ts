@@ -285,13 +285,13 @@ export const updateOptions = async(options = {
     Capability.SkipToPrevious,
   ],
 
-  // Icons for the notification on Android (if you don't like the default ones)
-  // playIcon: require('./play-icon.png'),
-  // pauseIcon: require('./pause-icon.png'),
-  // stopIcon: require('./stop-icon.png'),
-  // previousIcon: require('./previous-icon.png'),
-  // nextIcon: require('./next-icon.png'),
-  // icon: notificationIcon, // The notification icon
+  // 通知栏图标：统一换成 lucide 线性风格（与 MusicFree 一致），状态栏小图标用单色 app 图标。
+  // 通知外观由 Notification 对象内容决定，与生成器（builder/provider）无关，因此无需迁移播放器内核。
+  icon: require('./mf_ic_notification.png'),
+  playIcon: require('./notification-icons/ic_notification_play.png'),
+  pauseIcon: require('./notification-icons/ic_notification_pause.png'),
+  previousIcon: require('./notification-icons/ic_notification_previous.png'),
+  nextIcon: require('./notification-icons/ic_notification_next.png'),
 }) => {
   return TrackPlayer.updateOptions(options)
 }
