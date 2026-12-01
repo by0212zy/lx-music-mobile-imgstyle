@@ -1,5 +1,6 @@
 import { downloadFile, stopDownload, existsFile, mkdir, unlink, writeFile, stat } from '@/utils/fs'
 import RNFS from 'react-native-fs'
+import { publishToDownloads, deleteFromDownloads } from '@/utils/nativeModules/download'
 import { getData, saveData } from '@/plugins/storage'
 import { getMusicUrl as getOnlineMusicUrl, getLyricInfo as getOnlineLyricInfo } from '@/core/music/online'
 import { getPlayQuality } from '@/core/music/utils'
@@ -12,8 +13,9 @@ import { toast, requestStoragePermission } from '@/utils/tools'
 
 const STORAGE_KEY = '@imgstyle_download_list'
 const RECORD_KEY = '@imgstyle_download_records'
-// 保存到公共下载目录 Download/lx/
-export const DOWNLOAD_DIR = `${RNFS.DownloadDirectoryPath}/lx`
+// targetSdk 33 下 WRITE_EXTERNAL_STORAGE 对公共目录失效，下载先落到应用私有目录
+// （免权限、可靠），播放/进度/校验全部走这里；下载完成后再把副本发布到公共 Download/lx
+export const DOWNLOAD_DIR = `${RNFS.DocumentDirectoryPath}/lx`
 
 export type DownloadStatus = 'waiting' | 'running' | 'completed' | 'error' | 'paused'
 
@@ -174,6 +176,7 @@ const downloadLyric = async(item: DownloadItem) => {
     const lyricInfo = await getOnlineLyricInfo({ musicInfo: item.musicInfo, isRefresh: false })
     if (lyricInfo?.lyric) {
       await writeFile(item.lyricPath, lyricInfo.lyric, 'utf8')
+      void publishToDownloads(item.lyricPath, `${item.name}-${item.singer}.lrc`)
     }
   } catch (err) {
     console.log('download lyric failed', err)
@@ -203,6 +206,8 @@ const runTask = async(item: DownloadItem) => {
     jobMap.delete(item.id)
     if (result.statusCode < 200 || result.statusCode >= 300) throw new Error(`HTTP ${result.statusCode}`)
     updateItem(item.id, { status: 'completed', progress: 1 })
+    // 发布一份副本到公共 Download/lx，供用户在文件管理器中查看（私有目录副本用于播放）
+    void publishToDownloads(item.filePath, `${item.name}-${item.singer}.${item.ext}`)
     // 写入已下载记录（与任务列表分离，清除任务不会丢失）
     await upsertRecord({
       id: item.id,
@@ -278,6 +283,9 @@ export const removeDownloadTask = async(id: string, deleteFile = true) => {
   if (deleteFile) {
     if (await existsFile(item.filePath).catch(() => false)) await unlink(item.filePath).catch(() => {})
     if (await existsFile(item.lyricPath).catch(() => false)) await unlink(item.lyricPath).catch(() => {})
+    // 同步清理公共 Download/lx 里的副本
+    void deleteFromDownloads(`${item.name}-${item.singer}.${item.ext}`)
+    void deleteFromDownloads(`${item.name}-${item.singer}.lrc`)
     await removeRecord(id)
   }
   downloadList = downloadList.filter(i => i.id !== id)
