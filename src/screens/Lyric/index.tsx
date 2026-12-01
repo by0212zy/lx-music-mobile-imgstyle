@@ -194,10 +194,24 @@ export default memo(({ componentId }: { componentId: string }) => {
   // 唯一判据——绝不用「当前页恰好等于播放页」这种滑到别页后永不成立的条件（历史 bug：
   // 导致 syncMode 永远无法恢复、歌词再也不自动翻页，多个版本一直存在）。
   const pauseUntilRef = useRef(0)
+  // 恢复跟随的独立定时器 + 函数引用。
+  // 根因：旧逻辑把「恢复跟随」完全挂在依赖 nowPlayTime 的进度 effect 上，而
+  // useProgress 只在 playProgressChanged 事件到达时更新——暂停播放或进度轮询停顿时
+  // 该事件不触发，effect 根本不会被唤醒，暂停到期后也永远无法恢复跟随，表现为
+  // 「滑动后歌词再也不自动翻页」。改为每次暂停显式启动一个定时器，到点主动、
+  // 无条件恢复，彻底不依赖进度事件。
+  const resumeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const resumeFollowRef = useRef<() => void>(() => {})
   const pauseFollow = useCallback((ms: number) => {
     const until = Date.now() + ms
     if (until > pauseUntilRef.current) pauseUntilRef.current = until
     syncModeRef.current = false
+    // 每次暂停重排恢复定时器：以最后一次操作的截止时间为准
+    if (resumeTimerRef.current) clearTimeout(resumeTimerRef.current)
+    resumeTimerRef.current = setTimeout(() => {
+      resumeTimerRef.current = null
+      resumeFollowRef.current()
+    }, ms)
   }, [])
   const markSettle = useCallback(() => {
     settleUntilRef.current = Date.now() + 600
@@ -231,6 +245,43 @@ export default memo(({ componentId }: { componentId: string }) => {
     programFlipRef.current = { page, until: Date.now() + PROGRAM_FLIP_WINDOW }
     pagerRef.current?.setPage(page + SENTINEL)
   }, [])
+
+  // 恢复跟随：由 pauseFollow 启动的独立定时器到期时调用，不依赖进度事件。
+  // 主动清掉所有可能卡住跟随的状态，并把页面拉回当前播放所在页，恢复自动翻页。
+  const resumeFollow = useCallback(() => {
+    if (!didInitRef.current) return
+    if (pendingSwitchRef.current) return
+    if (positionedMusicIdRef.current !== musicIdRef.current) return
+    // 用户仍在拖拽：不能打断手势，但必须重排定时器重试，绝不能就此放弃——
+    // 否则恰好卡在拖拽未结束时到期，跟随就永远恢复不了（又是永久不翻页）。
+    if (userDragRef.current) {
+      resumeTimerRef.current = setTimeout(() => {
+        resumeTimerRef.current = null
+        resumeFollowRef.current()
+      }, 300)
+      return
+    }
+    // 无条件清除所有暂停/锁状态，确保跟随通道彻底打开
+    pauseUntilRef.current = 0
+    userPageLockRef.current = null
+    settleUntilRef.current = 0
+    anchorRef.current = false
+    syncModeRef.current = true
+    // 用真实进度定位到播放页并翻过去
+    if (progressHighMusicIdRef.current !== musicIdRef.current) {
+      progressHighRef.current = nowPlayTimeRef.current
+      progressHighMusicIdRef.current = musicIdRef.current
+    }
+    const target = clamp(
+      pageForLine(lineIndexForTime(Math.max(nowPlayTimeRef.current, progressHighRef.current))),
+      0,
+      Math.max(0, realPageCount - 1),
+    )
+    pageRef.current = target
+    setPage(target)
+    programmaticSetPage(target)
+  }, [pageForLine, lineIndexForTime, realPageCount, programmaticSetPage])
+  resumeFollowRef.current = resumeFollow
 
   // 进度高水位：本曲已确认到达的最大播放时间（秒）。
   // 根因：nowPlayTime 来自每 ~1s 的异步 getPosition() 轮询。点击歌词/空白区/翻页会先
@@ -344,6 +395,8 @@ export default memo(({ componentId }: { componentId: string }) => {
     pendingLandingRef.current = null
     if (landingTimerRef.current) { clearTimeout(landingTimerRef.current); landingTimerRef.current = null }
     if (dragIdleTimerRef.current) { clearTimeout(dragIdleTimerRef.current); dragIdleTimerRef.current = null }
+    // 切歌重建 PagerView 时取消在途的恢复定时器，避免旧歌的定时器到点后拉回新歌页面
+    if (resumeTimerRef.current) { clearTimeout(resumeTimerRef.current); resumeTimerRef.current = null }
   }, [])
 
   const commitLanding = useCallback(() => {
@@ -437,8 +490,9 @@ export default memo(({ componentId }: { componentId: string }) => {
         // 若落点收敛定时器仍在等待，交给它处理，不抢先收尾
         if (landingTimerRef.current != null || pendingLandingRef.current != null) return
         userDragRef.current = false
-        // 跟随恢复统一由进度 effect 按 pauseUntilRef 到期判断，此处不再用
-        // 「当前页恰好等于播放页」这个永不成立的条件（历史不自动翻页的元凶）。
+        // 跟随恢复由 pauseFollow 启动的独立定时器（resumeFollow）负责，完全不依赖
+        // 进度事件——否则暂停播放时进度不变，effect 永不触发，出现「滑动后不跟随」。
+        // 若恰好有重试定时器在等 userDragRef 清空，这里清掉后它下一轮即可恢复。
       }, 400)
     }
   }, [pauseFollow])
@@ -446,6 +500,7 @@ export default memo(({ componentId }: { componentId: string }) => {
   useEffect(() => () => {
     if (dragIdleTimerRef.current) clearTimeout(dragIdleTimerRef.current)
     if (landingTimerRef.current) clearTimeout(landingTimerRef.current)
+    if (resumeTimerRef.current) clearTimeout(resumeTimerRef.current)
   }, [])
 
   const handlePageSelected = useCallback(({ nativeEvent }: PagerViewOnPageSelectedEvent) => {
