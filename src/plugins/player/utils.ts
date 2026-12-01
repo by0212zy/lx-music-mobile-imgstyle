@@ -285,13 +285,9 @@ export const updateOptions = async(options = {
     Capability.SkipToPrevious,
   ],
 
-  // 通知栏图标：统一换成 lucide 线性风格（与 MusicFree 一致），状态栏小图标用单色 app 图标。
-  // 通知外观由 Notification 对象内容决定，与生成器（builder/provider）无关，因此无需迁移播放器内核。
-  icon: require('./mf_ic_notification.png'),
-  playIcon: require('./notification-icons/ic_notification_play.png'),
-  pauseIcon: require('./notification-icons/ic_notification_pause.png'),
-  previousIcon: require('./notification-icons/ic_notification_previous.png'),
-  nextIcon: require('./notification-icons/ic_notification_next.png'),
+  // 通知图标/布局已完全在 native 层复制 MusicFree（lucide 原版 vector 图标 +
+  // [收藏][上一首][播放/暂停][下一首][歌词] 五键 + 单色小图标 + 渠道名「正在播放」），
+  // 这些资源随 react-native-track-player fork 一起打包，JS 层无需再传图标。
 }) => {
   return TrackPlayer.updateOptions(options)
 }

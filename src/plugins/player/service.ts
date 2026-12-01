@@ -6,7 +6,12 @@ import { isTempId, isEmpty } from './utils'
 // import { play as lrcPlay, pause as lrcPause } from '@/core/lyric'
 import { exitApp } from '@/core/common'
 import { getCurrentTrackId } from './playList'
-import { pause, play, playNext, playPrev } from '@/core/player/player'
+import { pause, play, playNext, playPrev, collectMusic, uncollectMusic } from '@/core/player/player'
+import { navigations } from '@/navigation'
+import commonState from '@/store/common/state'
+import playerState from '@/store/player/state'
+import { getListMusics } from '@/core/list'
+import { LIST_IDS } from '@/config/constant'
 
 let isInitialized = false
 
@@ -23,6 +28,27 @@ const handleExitApp = async(reason: string) => {
   exitApp(reason)
 }
 
+
+// Toggle favorite from the notification button, keeping the notification icon in sync.
+const toggleFavoriteFromNotification = async() => {
+  const musicInfo = playerState.playMusicInfo.musicInfo
+  if (!musicInfo) return
+  const info = 'progress' in musicInfo ? musicInfo.metadata.musicInfo : musicInfo
+  let collected = false
+  try {
+    const loveList = await getListMusics(LIST_IDS.LOVE)
+    collected = loveList.some(item => item.id === info.id)
+  } catch {
+    collected = false
+  }
+  if (collected) {
+    uncollectMusic()
+    void TrackPlayer.setFavoriteActive(false)
+  } else {
+    collectMusic()
+    void TrackPlayer.setFavoriteActive(true)
+  }
+}
 
 const registerPlaybackService = async() => {
   if (isInitialized) return
@@ -51,6 +77,17 @@ const registerPlaybackService = async() => {
   TrackPlayer.addEventListener(TPEvent.RemoteStop, () => {
     // console.log('remote-stop')
     void handleExitApp('Remote Stop')
+  })
+
+  // MusicFree-style notification: open lyric screen
+  TrackPlayer.addEventListener('remote-lyric' as TPEvent, () => {
+    const componentId = commonState.componentIds.home
+    if (componentId) navigations.pushLyricScreen(componentId)
+  })
+
+  // MusicFree-style notification: toggle favorite (like) of the current track
+  TrackPlayer.addEventListener(TPEvent.RemoteLike, () => {
+    void toggleFavoriteFromNotification()
   })
 
   // TrackPlayer.addEventListener(TPEvent.RemoteDuck, async({ permanent, paused, ducking }) => {
