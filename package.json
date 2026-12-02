@@ -64,7 +64,7 @@
     "react-native-pager-view": "6.7.1",
     "react-native-quick-base64": "^2.2.2",
     "react-native-quick-md5": "^3.0.9",
-    "react-native-track-player": "github:by0212zy/react-native-track-player#3dbc44784e547670fe7e886cda23a5f93a1ca444",
+    "react-native-track-player": "github:by0212zy/react-native-track-player#ff447511e6496e1ad9f7b91f2bd44fbc37d0524d",
     "react-native-vector-icons": "10.2.0"
   },
   "devDependencies": {
