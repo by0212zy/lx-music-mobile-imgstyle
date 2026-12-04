@@ -8,14 +8,23 @@ interface Props {
   onScrollTop: () => void
   onScrollBottom: () => void
   onLocatePlaying: () => void
+  onSort?: () => void
 }
 
-// 列表快捷导航：滚动到顶部、滚动到底部、定位到正在播放的歌曲
+// 列表快捷导航：排序、滚动到顶部、滚动到底部、定位到正在播放的歌曲
 // 竖向胶囊条：统一磨砂容器 + 细分隔线，定位播放用主题色实心突出
-const ListNavButtons = memo(({ onScrollTop, onScrollBottom, onLocatePlaying }: Props) => {
+const ListNavButtons = memo(({ onScrollTop, onScrollBottom, onLocatePlaying, onSort }: Props) => {
   const theme = useTheme()
   return (
     <View style={styles.container}>
+      {onSort
+        ? <>
+            <TouchableOpacity style={styles.btn} activeOpacity={0.6} onPress={onSort}>
+              <Icon name="list-order" size={18} color={theme['c-primary-font']} />
+            </TouchableOpacity>
+            <View style={styles.separator} />
+          </>
+        : null}
       <TouchableOpacity style={styles.btn} activeOpacity={0.6} onPress={onScrollTop}>
         <Icon name="chevron-left" size={20} color={theme['c-primary-font']} style={styles.iconUp} />
       </TouchableOpacity>

@@ -6,7 +6,7 @@ import listState from '@/store/list/state'
 import playerState from '@/store/player/state'
 import { getListPosition, getListPrevSelectId, saveListPosition } from '@/utils/data'
 // import { useMusicList } from '@/store/list/hook'
-import { getListMusics, setActiveList } from '@/core/list'
+import { getListMusics, setActiveList, updateListMusicPosition } from '@/core/list'
 import ListItem, { ITEM_HEIGHT } from './ListItem'
 import { createStyle, getRowInfo } from '@/utils/tools'
 import { usePlayInfo, usePlayMusicInfo } from '@/store/player/hook'
@@ -16,6 +16,8 @@ import { useActiveListId } from '@/store/list/hook'
 import { useSettingValue } from '@/store/setting/hook'
 import DraggableScrollBar, { type DraggableScrollBarType } from '@/components/OnlineList/DraggableScrollBar'
 import ListNavButtons from '@/components/common/ListNavButtons'
+import ListSortModal, { type ListSortModalType } from '@/components/common/ListSortModal'
+import { sortMusicList, getListSortInfo, saveListSortInfo, defaultSortInfo, type ListSortInfo } from '@/utils/listSort'
 
 type FlatListType = FlatListProps<LX.Music.MusicInfo>
 
@@ -50,6 +52,8 @@ const List = forwardRef<ListType, ListProps>(({ onShowMenu, onMuiltSelectMode, o
   // const t = useI18n()
   const flatListRef = useRef<FlatList>(null)
   const scrollBarRef = useRef<DraggableScrollBarType>(null)
+  const sortModalRef = useRef<ListSortModalType>(null)
+  const sortInfoRef = useRef<ListSortInfo>(defaultSortInfo)
   const [currentList, setList] = useState<LX.List.ListMusics>([])
   const listFirstScrollRef = useRef(false)
   const isMultiSelectModeRef = useRef(false)
@@ -103,6 +107,18 @@ const List = forwardRef<ListType, ListProps>(({ onShowMenu, onMuiltSelectMode, o
     },
   }))
 
+  // 应用当前排序偏好到列表（视图层）
+  const applySort = (list: LX.List.ListMusics): LX.List.ListMusics => {
+    if (sortInfoRef.current.field == 'original' && sortInfoRef.current.type == 'up') return list
+    return sortMusicList(list, sortInfoRef.current.field, sortInfoRef.current.type, global.i18n.locale)
+  }
+
+  useEffect(() => {
+    void getListSortInfo().then((info) => {
+      if (info) sortInfoRef.current = info
+    })
+  }, [])
+
   useEffect(() => {
     let isUpdateingList = true
     const updateList = (id: string) => {
@@ -115,7 +131,7 @@ const List = forwardRef<ListType, ListProps>(({ onShowMenu, onMuiltSelectMode, o
           if (currentListIdRef.current != id) return
           selectedListRef.current = []
           setSelectedList([])
-          setList([...list])
+          setList(applySort([...list]))
           requestAnimationFrame(() => {
             isUpdateingList = false
             listFirstScrollRef.current = true
@@ -140,7 +156,7 @@ const List = forwardRef<ListType, ListProps>(({ onShowMenu, onMuiltSelectMode, o
         if (currentListIdRef.current != id) return
         selectedListRef.current = []
         setSelectedList([])
-        setList([...list])
+        setList(applySort([...list]))
       })
     }
 
@@ -201,6 +217,22 @@ const List = forwardRef<ListType, ListProps>(({ onShowMenu, onMuiltSelectMode, o
         animated: true,
       })
     } catch {}
+  }
+
+  const handleSort = () => {
+    sortModalRef.current?.show(sortInfoRef.current, (info) => {
+      sortInfoRef.current = info
+      void saveListSortInfo(info)
+      const id = listState.activeListId
+      if (!id) return
+      void getListMusics(id).then((list) => {
+        const sorted = sortMusicList([...list], info.field, info.type, global.i18n.locale)
+        // 视图层立即更新
+        if (currentListIdRef.current == id) setList(sorted)
+        // 永久写回存储顺序
+        void updateListMusicPosition(id, 0, sorted.map(m => m.id))
+      })
+    })
   }
 
   const handleUpdateSelectedList = (newList: LX.List.ListMusics) => {
@@ -322,7 +354,9 @@ const List = forwardRef<ListType, ListProps>(({ onShowMenu, onMuiltSelectMode, o
         onScrollTop={handleScrollTop}
         onScrollBottom={handleScrollBottom}
         onLocatePlaying={handleLocatePlaying}
+        onSort={handleSort}
       />
+      <ListSortModal ref={sortModalRef} />
     </View>
   )
 })

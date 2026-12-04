@@ -109,6 +109,8 @@
   "list_select_single": "Single",
   "list_select_unall": "Select none",
   "list_sort": "Sort Songs",
+  "list_sort_new_original": "Default Order",
+  "list_sort_new_title": "Sort List",
   "list_sort_modal_by_album": "Album",
   "list_sort_modal_by_down": "Descending",
   "list_sort_modal_by_field": "Sort Field",

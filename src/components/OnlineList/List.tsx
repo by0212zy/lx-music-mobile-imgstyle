@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState, forwardRef, useImperativeHandle } from 'react'
+import { useMemo, useRef, useState, useEffect, forwardRef, useImperativeHandle } from 'react'
 import { FlatList, type FlatListProps, RefreshControl, View } from 'react-native'
 
 // import { useMusicList } from '@/store/list/hook'
@@ -15,6 +15,8 @@ import { handlePlay } from './listAction'
 import { useSettingValue } from '@/store/setting/hook'
 import DraggableScrollBar, { type DraggableScrollBarType } from './DraggableScrollBar'
 import ListNavButtons from '@/components/common/ListNavButtons'
+import ListSortModal, { type ListSortModalType } from '@/components/common/ListSortModal'
+import { sortMusicList, getListSortInfo, saveListSortInfo, defaultSortInfo, type ListSortInfo } from '@/utils/listSort'
 import { usePlayerMusicInfo } from '@/store/player/hook'
 
 type FlatListType = FlatListProps<LX.Music.MusicInfoOnline>
@@ -63,6 +65,9 @@ const List = forwardRef<ListType, ListProps>(({
   const theme = useTheme()
   const flatListRef = useRef<FlatList>(null)
   const scrollBarRef = useRef<DraggableScrollBarType>(null)
+  const sortModalRef = useRef<ListSortModalType>(null)
+  const sortInfoRef = useRef<ListSortInfo>(defaultSortInfo)
+  const rawListRef = useRef<LX.Music.MusicInfoOnline[]>([])
   const [currentList, setList] = useState<LX.Music.MusicInfoOnline[]>([])
   const [showSource, setShowSource] = useState(false)
   const isMultiSelectModeRef = useRef(false)
@@ -78,9 +83,22 @@ const List = forwardRef<ListType, ListProps>(({
   // const currentListIdRef = useRef('')
   // console.log('render music list')
 
+  const applySort = (list: LX.Music.MusicInfoOnline[]): LX.Music.MusicInfoOnline[] => {
+    if (sortInfoRef.current.field == 'original' && sortInfoRef.current.type == 'up') return list
+    return sortMusicList(list, sortInfoRef.current.field, sortInfoRef.current.type, global.i18n.locale)
+  }
+
+  useEffect(() => {
+    void getListSortInfo().then((info) => {
+      if (info) sortInfoRef.current = info
+    })
+  }, [])
+
   useImperativeHandle(ref, () => ({
     setList(list, isAppend, showSource) {
-      setList(list)
+      // 记录未排序的原始数据，追加分页时基于完整数据重排
+      rawListRef.current = isAppend ? [...rawListRef.current, ...list] : [...list]
+      setList(applySort(rawListRef.current))
       setShowSource(showSource)
       if (!isAppend && selectedListRef.current.length) setSelectedList(selectedListRef.current = [])
     },
@@ -254,6 +272,13 @@ const List = forwardRef<ListType, ListProps>(({
   const handleScrollBottom = () => {
     flatListRef.current?.scrollToEnd({ animated: true })
   }
+  const handleSort = () => {
+    sortModalRef.current?.show(sortInfoRef.current, (info) => {
+      sortInfoRef.current = info
+      void saveListSortInfo(info)
+      setList(applySort(rawListRef.current))
+    })
+  }
 
   return (
     <View style={styles.listContainer}>
@@ -294,7 +319,9 @@ const List = forwardRef<ListType, ListProps>(({
         onScrollTop={handleScrollTop}
         onScrollBottom={handleScrollBottom}
         onLocatePlaying={handleLocatePlaying}
+        onSort={handleSort}
       />
+      <ListSortModal ref={sortModalRef} />
     </View>
   )
 })
