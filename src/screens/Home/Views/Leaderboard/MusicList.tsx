@@ -52,10 +52,10 @@ export default forwardRef<MusicListType, {}>((props, ref) => {
   }, [])
 
 
-  const handlePlayList: OnlineListProps['onPlayList'] = (index) => {
+  const handlePlayList: OnlineListProps['onPlayList'] = (index, list) => {
     const listDetailInfo = boardState.listDetailInfo
     // console.log(boardState.listDetailInfo)
-    void handlePlay(listDetailInfo.id, listDetailInfo.list, index)
+    void handlePlay(listDetailInfo.id, list, index)
   }
   const handleRefresh: OnlineListProps['onRefresh'] = () => {
     const page = 1

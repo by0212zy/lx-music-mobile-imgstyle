@@ -17,7 +17,7 @@ import { useSettingValue } from '@/store/setting/hook'
 import DraggableScrollBar, { type DraggableScrollBarType } from '@/components/OnlineList/DraggableScrollBar'
 import ListNavButtons from '@/components/common/ListNavButtons'
 import ListSortModal, { type ListSortModalType } from '@/components/common/ListSortModal'
-import { sortMusicList, getListSortInfo, saveListSortInfo, defaultSortInfo, type ListSortInfo } from '@/utils/listSort'
+import { sortMusicList, getListSortInfo, saveListSortInfo, getOriginOrder, buildSortBase, defaultSortInfo, type ListSortInfo } from '@/utils/listSort'
 
 type FlatListType = FlatListProps<LX.Music.MusicInfo>
 
@@ -63,6 +63,12 @@ const List = forwardRef<ListType, ListProps>(({ onShowMenu, onMuiltSelectMode, o
   const selectedListRef = useRef<LX.List.ListMusics>([])
   const currentListIdRef = useRef('')
   const waitJumpListPositionRef = useRef(false)
+
+  useEffect(() => {
+    void getListSortInfo().then((info) => {
+      if (info) sortInfoRef.current = info
+    })
+  }, [])
   const rowInfo = useRef(getRowInfo())
   const isShowAlbumName = useSettingValue('list.isShowAlbumName')
   const isShowInterval = useSettingValue('list.isShowInterval')
@@ -107,18 +113,6 @@ const List = forwardRef<ListType, ListProps>(({ onShowMenu, onMuiltSelectMode, o
     },
   }))
 
-  // 应用当前排序偏好到列表（视图层）
-  const applySort = (list: LX.List.ListMusics): LX.List.ListMusics => {
-    if (sortInfoRef.current.field == 'original' && sortInfoRef.current.type == 'up') return list
-    return sortMusicList(list, sortInfoRef.current.field, sortInfoRef.current.type, global.i18n.locale)
-  }
-
-  useEffect(() => {
-    void getListSortInfo().then((info) => {
-      if (info) sortInfoRef.current = info
-    })
-  }, [])
-
   useEffect(() => {
     let isUpdateingList = true
     const updateList = (id: string) => {
@@ -131,7 +125,7 @@ const List = forwardRef<ListType, ListProps>(({ onShowMenu, onMuiltSelectMode, o
           if (currentListIdRef.current != id) return
           selectedListRef.current = []
           setSelectedList([])
-          setList(applySort([...list]))
+          setList([...list])
           requestAnimationFrame(() => {
             isUpdateingList = false
             listFirstScrollRef.current = true
@@ -156,7 +150,7 @@ const List = forwardRef<ListType, ListProps>(({ onShowMenu, onMuiltSelectMode, o
         if (currentListIdRef.current != id) return
         selectedListRef.current = []
         setSelectedList([])
-        setList(applySort([...list]))
+        setList([...list])
       })
     }
 
@@ -225,12 +219,16 @@ const List = forwardRef<ListType, ListProps>(({ onShowMenu, onMuiltSelectMode, o
       void saveListSortInfo(info)
       const id = listState.activeListId
       if (!id) return
-      void getListMusics(id).then((list) => {
-        const sorted = sortMusicList([...list], info.field, info.type, global.i18n.locale)
-        // 视图层立即更新
-        if (currentListIdRef.current == id) setList(sorted)
-        // 永久写回存储顺序
-        void updateListMusicPosition(id, 0, sorted.map(m => m.id))
+      void getOriginOrder(id).then((originIds) => {
+        void getListMusics(id).then((list) => {
+          // 始终基于原始顺序快照排序，保证同一方式反复点选结果一致（幂等）
+          const base = buildSortBase(list, originIds, id)
+          const sorted = sortMusicList(base, info.field, info.type, global.i18n.locale)
+          // 视图层立即更新
+          if (currentListIdRef.current == id) setList(sorted)
+          // 永久写回存储顺序
+          void updateListMusicPosition(id, 0, sorted.map(m => m.id))
+        })
       })
     })
   }

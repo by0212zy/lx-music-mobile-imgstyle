@@ -31,7 +31,7 @@ export interface ListProps {
   onSelectAll: (isAll: boolean) => void
   onRefresh: () => void
   onLoadMore: () => void
-  onPlayList?: (index: number) => void
+  onPlayList?: (index: number, list: LX.Music.MusicInfoOnline[]) => void
   progressViewOffset?: number
   ListHeaderComponent?: FlatListType['ListEmptyComponent']
   checkHomePagerIdle: boolean
@@ -90,7 +90,11 @@ const List = forwardRef<ListType, ListProps>(({
 
   useEffect(() => {
     void getListSortInfo().then((info) => {
-      if (info) sortInfoRef.current = info
+      if (info) {
+        sortInfoRef.current = info
+        // 偏好可能晚于数据加载完成，此时用已加载的原始数据重新应用排序
+        if (rawListRef.current.length) setList(applySort(rawListRef.current))
+      }
     })
   }, [])
 
@@ -180,7 +184,7 @@ const List = forwardRef<ListType, ListProps>(({
         handleSelect(item, index)
       } else {
         if (settingState.setting['list.isClickPlayList'] && onPlayList != null) {
-          onPlayList(index)
+          onPlayList(index, currentList)
         } else {
           // console.log(currentList[index])
           handlePlay(currentList[index])

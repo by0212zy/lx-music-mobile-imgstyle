@@ -81,3 +81,48 @@ export const saveListSortInfo = async(info: ListSortInfo) => {
 
 /** 恢复默认顺序（升序） */
 export const defaultSortInfo: ListSortInfo = { field: 'original', type: 'up' }
+
+// ── 本地歌单原始顺序快照 ──
+// 本地歌单排序会把结果永久写回存储。若每次都基于「已排序的当前顺序」再排，
+// 「默认顺序降序（反转）」等操作不幂等，每点一次确定列表就翻转一次。
+// 因此在首次排序前保存一份原始顺序快照，之后每次都基于该快照排序，保证幂等。
+const ORIGIN_ORDER_KEY = '@list_sort_origin_order_'
+
+/** 读取歌单的原始顺序快照（id 数组） */
+export const getOriginOrder = async(listId: string): Promise<string[] | null> => {
+  return getData<string[]>(ORIGIN_ORDER_KEY + listId)
+}
+
+/** 保存歌单的原始顺序快照 */
+export const saveOriginOrder = async(listId: string, ids: string[]): Promise<void> => {
+  await saveData(ORIGIN_ORDER_KEY + listId, ids)
+}
+
+/**
+ * 基于原始顺序快照还原歌曲列表。
+ * - 若存在快照：按快照 id 顺序还原，快照之后新增的歌曲（当前有、快照无）追加到末尾。
+ * - 若无快照：用当前顺序作为基础并保存快照。
+ */
+export const buildSortBase = <T extends LX.Music.MusicInfo>(
+  list: T[],
+  originIds: string[] | null,
+  listId: string,
+): T[] => {
+  const ids = originIds?.length ? originIds : list.map(m => m.id)
+  if (!originIds?.length) void saveOriginOrder(listId, ids)
+  const map = new Map(list.map(m => [m.id, m]))
+  const base: T[] = []
+  const added = new Set<string>()
+  for (const id of ids) {
+    const m = map.get(id)
+    if (m) {
+      base.push(m)
+      added.add(id)
+    }
+  }
+  // 快照之后新增的歌曲追加到末尾
+  for (const m of list) {
+    if (!added.has(m.id)) base.push(m)
+  }
+  return base
+}
