@@ -28,17 +28,17 @@ import { createStyle } from '@/utils/tools'
 const clamp = (value: number, min: number, max: number) => Math.min(max, Math.max(min, value))
 const SENTINEL = 1
 const NAV_LOCK_MS = 450
-// 用户手势只认「拖拽会话标志」userDragRef，绝不用时间窗口推断。
-// 旧逻辑用 dragAtRef < 900ms 兜底，会把「点击 seek 后异步生效的程序回声」误判成用户手势，
-// 使其在落点收敛里覆盖真实滑动落点，表现为「点段落再立即滑页必然弹回点击页」。
-// 程序回声发生在拖拽会话之外，userDragRef 为 false，天然被识别为程序落点。
-// 程序 setPage 后守卫窗口：窗口内的 onPageSelected 只认目标真实页，其余（旧页/中间态/哨兵）一律忽略。
-const PROGRAM_FLIP_WINDOW = 1300
+// ── 翻页来源判据（重构）──────────────────────────────────────────────────
+// PagerView 的 onPageSelected 是异步回声，程序 setPage 与用户手势都会触发，
+// 无法从回调本身区分来源。唯一可靠的用户意图信号是
+// onPageScrollStateChanged('dragging')——程序 setPage 绝不会触发 dragging。
+// 因此：只在拖拽会话中记录 onPageSelected 作为用户落点，程序回声一律忽略。
+// 这一条判据取代了旧的 programFlip/seekEchoGuard/dragAt 时间窗口猜来源机制，
+// 从根上消除「几率高率跳回播放页」的竞态。
 // 切歌等待新歌词就绪的最长时间（超时后兜底定位到首页，绝不用旧歌词分页）
 const SWITCH_WAIT_MS = 5000
-// 落点收敛防抖：PagerView 一次翻页会连续发多个 onPageSelected（经过的中间页 +
-// 程序 setPage 的回声 + 手势落点），顺序与来源无法可靠分辨。唯一真相是「PagerView
-// 最终停稳的那一页」= 最后一次回调。用短防抖把连续回调收敛为一次落点提交。
+// 落点收敛防抖：一次手势会连发多个 onPageSelected（中间页 + 落点），
+// 取最后一次为真实落点。短防抖把同一次手势的多次回调收敛为一次提交。
 const LANDING_SETTLE_MS = 140
 
 interface SlideLine {
@@ -158,9 +158,8 @@ export default memo(({ componentId }: { componentId: string }) => {
   const pagerRef = useRef<PagerView>(null)
   const pageRef = useRef(0)
   const syncModeRef = useRef(true)
-  const dragAtRef = useRef(0)
-  // 用户正在真实拖拽的会话标志：dragging 时置位，idle/settling 结束才清除。
-  // 比时间戳窗口可靠——慢速拖动跨过窗口也不会被误判为程序翻页而拉回。
+  // 用户正在真实拖拽的会话标志：仅由 onPageScrollStateChanged 的 dragging 驱动。
+  // 程序 setPage 不触发 dragging，故它是区分「用户手势 vs 程序回声」的唯一可靠信号。
   const userDragRef = useRef(false)
   const navLockRef = useRef(false)
   const navTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
@@ -193,15 +192,6 @@ export default memo(({ componentId }: { componentId: string }) => {
     anchorRef.current = false
   }, [])
 
-  // 点击歌词段落 seek 回声守卫：
-  // 点击段落会 setProgress → playLine 变化 → 高亮/layout 变化 → PagerView 重发
-  // onPageSelected 报告「点击所在页」。若此时用户紧接着滑动，这个程序回声会落在
-  // 拖拽会话内被误判为 isUser，进而在落点收敛里覆盖真实滑动落点，表现为
-  // 「点段落再立即滑页，必然弹回点击段落后」。此处记录点击目标页，窗口内
-  // 精确忽略「报告点击页」的回声；用户滑到其它页的落点不受影响。
-  // 用户落点提交（commitLanding）后即清除，避免影响随后滑回点击页的操作。
-  const seekEchoGuardRef = useRef<{ page: number, until: number } | null>(null)
-
   // ── 用户浏览锁：忠实实现「停在我滑到的页，播放到我滑到的页才跟随」──────────
   // 用户纯滑动翻页到某页 P 后（hold=true），记录锁定页与该页的歌词行范围
   // [startLine, endLine]。解锁规则只有一条：播放进度真正推进并落进该行范围内时
@@ -227,13 +217,9 @@ export default memo(({ componentId }: { componentId: string }) => {
     anchorRef.current = false
   }, [realPages])
 
-  // 程序翻页守卫：记录最近一次"程序主动 setPage"的目标真实页与截止时间。
-  // PagerView 的 onPageSelected 是异步回声，在翻页动画的中间态可能报告旧页；
-  // 若把旧页回声当用户手势处理（覆盖 pageRef 并 setPage 回旧页），就表现为"翻页后退回上一页"。
-  // 守卫窗口内只接受"目标真实页"的回声落地，其余一律忽略；用户真实拖拽会立即解除守卫。
-  const programFlipRef = useRef<{ page: number, until: number } | null>(null)
+  // 程序翻页：直接 setPage。由于 onPageSelected 只认拖拽会话（userDragRef），
+  // 程序 setPage 产生的所有回声都会被 handlePageSelected 忽略，无需时间窗口守卫。
   const programmaticSetPage = useCallback((page: number) => {
-    programFlipRef.current = { page, until: Date.now() + PROGRAM_FLIP_WINDOW }
     pagerRef.current?.setPage(page + SENTINEL)
   }, [])
 
@@ -333,85 +319,57 @@ export default memo(({ componentId }: { componentId: string }) => {
     else void playNext()
   }, [lockNav, cancelSwitchSeek, musicInfo.id, lyricLines])
 
-  // ── 落点收敛（彻底解决翻页回弹）──────────────────────────────────────────
-  // 根因：PagerView 一次翻页会连续发多个 onPageSelected（经过的中间页 + 程序 setPage
-  // 回声 + 手势落点），来源与顺序都无法可靠分辨。旧代码把「第一个可信回调」当最终
-  // 落点并清掉手势标志，导致真正的落点回调被忽略，页面停在旧页。
-  // 对策：不管来源，先把每次回调记为「候选落点」并重置一个短防抖；PagerView 停稳
-  // 后不再有新回调，防抖触发时提交「最后一次候选」——即 PagerView 实际停留的页。
-  const pendingLandingRef = useRef<{ position: number, isUser: boolean } | null>(null)
+  // ── 落点收敛（重构：唯一判据 = 真实拖拽会话）──────────────────────────────
+  // 根治思路：程序 setPage / seek 引起的 onPageSelected 回声都发生在「拖拽会话之外」。
+  // 只有用户真实滑动才会触发 onScrollStateChanged('dragging')。因此在 handlePageSelected
+  // 入口只接受「userDragRef 为真」的回调，程序回声在此被直接丢弃，不再进入收敛。
+  // 这样进入收敛的必是用户手势，不需要 isUser 推断、也不需要任何时间窗口守卫，
+  // 从根本上消除了「几率高率跳回播放页 / 点段落后滑页弹回」的竞态。
+  const pendingLandingRef = useRef<number | null>(null) // 仅存 position，来源已确定为用户
   const landingTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const dragIdleTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
 
-  // 清掉所有在途落点/拖拽收尾：切歌重建 PagerView 时调用，
-  // 防止旧 PagerView 的迟到回调落到新歌的页面上。
+  // 切歌重建 PagerView 时清掉在途落点，防止旧页的迟到回调落到新歌页面上。
   const clearLanding = useCallback(() => {
     pendingLandingRef.current = null
     if (landingTimerRef.current) { clearTimeout(landingTimerRef.current); landingTimerRef.current = null }
     if (dragIdleTimerRef.current) { clearTimeout(dragIdleTimerRef.current); dragIdleTimerRef.current = null }
+    userDragRef.current = false
   }, [])
 
   const commitLanding = useCallback(() => {
-    const landing = pendingLandingRef.current
+    const position = pendingLandingRef.current
     pendingLandingRef.current = null
-    // 用户落点已确定：立即清除点击 seek 回声守卫，之后播放推进/自动跟随回到这一页不再被拦。
-    seekEchoGuardRef.current = null
-    if (!landing) return
+    // 一次手势的落点已提交，拖拽会话结束。此后到达的程序回声将因 userDragRef=false 被忽略。
+    userDragRef.current = false
+    if (position == null) return
     if (pendingSwitchRef.current) return
-    const { position, isUser } = landing
 
     const slide = slides[position]
     if (!slide) return
 
     if (slide.sentinel) {
-      // 停稳在哨兵页：仅用户手势才切歌，程序性落点回弹到相邻真实页。
-      // 哨兵回弹不受用户锁守卫限制，否则锁存在时会卡在空白哨兵页。
-      if (isUser) requestSwitch(slide.sentinel)
-      else {
-        const fallback = slide.sentinel === 'prev' ? SENTINEL : SENTINEL + Math.max(0, realPageCount - 1)
-        pagerRef.current?.setPage(fallback)
-      }
-      dragAtRef.current = 0
-      userDragRef.current = false
-      programFlipRef.current = null
+      // 用户滑到哨兵页 → 切歌。哨兵只可能由用户手势到达（程序 setPage 从不设哨兵）。
+      requestSwitch(slide.sentinel)
       userPageLockRef.current = null
       return
     }
-
-    // 【防跳回】用户锁存在期间，拒绝「程序性落点」（真实页）。
-    // PagerView 在歌词高亮/layout 变化、程序 setPage 动画中间态会重发 onPageSelected
-    // 报告「正在播放的页」，经收敛后进到这里；若无条件 setPage 就会把用户手动翻到的
-    // 页覆盖回播放页。用户落点（isUser=true）才是真实意图，正常处理并覆盖锁。
-    if (userPageLockRef.current && !isUser) return
 
     const realPage = clamp(position - SENTINEL, 0, Math.max(0, realPageCount - 1))
     pageRef.current = realPage
     setPage(realPage)
     setSelectedLine(null)
-    programFlipRef.current = null
-
-    if (isUser) {
-      // 用户纯滑动翻页：上浏览锁（hold=true），页面停在用户翻到的页。
-      // 只有播放进度真正追进该页歌词行范围时才解锁跟随——不跳回、不靠超时。
-      lockUserPage(realPage, true)
-      anchorRef.current = false
-      syncModeRef.current = false
-    }
-    // 程序落点（自动跟随）：不设用户锁，syncMode 由进度 effect 管理
-    dragAtRef.current = 0
-    userDragRef.current = false
+    // 用户滑动落点：上浏览锁，停在用户翻到的页。
+    // 只有播放进度真正追进该页歌词行范围时才解锁跟随——不跳回、不靠超时。
+    lockUserPage(realPage, true)
+    anchorRef.current = false
+    syncModeRef.current = false
   }, [slides, realPageCount, requestSwitch, lockUserPage])
 
   const scheduleLanding = useCallback((position: number) => {
-    // isUser 只认「当前是否处于真实拖拽会话」，绝不用时间窗口推断。
-    // 时间窗口兜底会把「点击 seek 生效后的程序回声」误判成用户手势，覆盖真实滑动
-    // 落点并把用户锁建到点击页，表现为「点段落再立即滑页必然弹回点击页」。
-    const isUser = userDragRef.current
-    const prev = pendingLandingRef.current
-    // 收敛窗口内一旦出现用户落点，后续到达的程序回声（isUser=false）不得覆盖它的位置，
-    // 否则最后一次回调若是报告播放页的回声，就会把落点替换成播放页。
-    if (prev?.isUser && !isUser) return
-    pendingLandingRef.current = { position, isUser: (prev?.isUser ?? false) || isUser }
+    // 进入这里已是用户手势（入口处已过滤程序回声）。记录最后一次回调为落点，
+    // 短防抖把同一次手势连发的多个 onPageSelected 收敛为一次提交。
+    pendingLandingRef.current = position
     if (landingTimerRef.current) clearTimeout(landingTimerRef.current)
     landingTimerRef.current = setTimeout(() => {
       landingTimerRef.current = null
@@ -422,39 +380,25 @@ export default memo(({ componentId }: { componentId: string }) => {
   const handleScrollStateChanged = useCallback(({ nativeEvent }: PageScrollStateChangedNativeEvent) => {
     const state = nativeEvent.pageScrollState
     if (state === 'dragging') {
+      // 用户真实接管：先清掉残留落点/定时器，再置位拖拽会话标志。
+      clearLanding()
       userDragRef.current = true
-      dragAtRef.current = Date.now()
-      // 用户真实接管：立刻作废点击 seek 的回声守卫与静默窗口，实现 0 延迟跟手。
-      // 否则窗口内"报告点击页"的程序回声会被守卫吞掉，或静默窗口让手势落点迟迟不跟随。
-      seekEchoGuardRef.current = null
+      // 作废静默窗口与锚定，让落点 0 延迟跟手
       settleUntilRef.current = 0
-      // 清除程序守卫与待提交落点，本次手势落点重新计算
-      programFlipRef.current = null
-      pendingLandingRef.current = null
-      if (landingTimerRef.current) { clearTimeout(landingTimerRef.current); landingTimerRef.current = null }
-      // 拖拽期间暂停自动跟随，避免播放推进把正在滑的页拉回。
-      // 松手落点由 commitLanding 上浏览锁；跟随是否恢复完全取决于播放进度是否
-      // 追进锁定页范围，不设超时、不用定时器。
       anchorRef.current = false
-      if (dragIdleTimerRef.current) {
-        clearTimeout(dragIdleTimerRef.current)
-        dragIdleTimerRef.current = null
-      }
-    } else if (state === 'idle' || state === 'settling') {
-      // 停稳后不再主动清 userDragRef；由落点收敛的 commitLanding 统一收尾。
-      // 这里仅兜底：若停稳后迟迟没有 onPageSelected（如轻点无明显位移），
-      // 才在 400ms 后清标志，并仅在无用户锁、已回播放页时恢复跟随。
+      cancelSwitchSeek()
+    } else if (state === 'idle') {
+      // 仅在最终停稳时兜底：轻点无明显位移、始终没有 onPageSelected 时清标志避免卡住。
+      // settling 是过渡态不处理。有在途落点时交给 commitLanding 收尾，保证落点不被漏掉。
+      if (landingTimerRef.current != null || pendingLandingRef.current != null) return
       if (dragIdleTimerRef.current) clearTimeout(dragIdleTimerRef.current)
       dragIdleTimerRef.current = setTimeout(() => {
         dragIdleTimerRef.current = null
-        // 若落点收敛定时器仍在等待，交给它处理，不抢先收尾
         if (landingTimerRef.current != null || pendingLandingRef.current != null) return
         userDragRef.current = false
-        // 跟随是否恢复完全由自动跟随 effect 按「播放进度是否进入锁定页范围」判定，
-        // 不靠定时器、也不靠进度是否变化的假设。
       }, 400)
     }
-  }, [])
+  }, [cancelSwitchSeek, clearLanding])
 
   useEffect(() => () => {
     if (dragIdleTimerRef.current) clearTimeout(dragIdleTimerRef.current)
@@ -464,14 +408,9 @@ export default memo(({ componentId }: { componentId: string }) => {
   const handlePageSelected = useCallback(({ nativeEvent }: PagerViewOnPageSelectedEvent) => {
     if (pendingSwitchRef.current) return
     if (navLockRef.current) return
-    // 点击歌词段落后的 seek 回声：PagerView 因高亮/layout 变化重发 onPageSelected
-    // 报告点击所在页。若不拦，它会在用户滑动的拖拽会话里被当成 isUser 落点，
-    // 覆盖真实滑动目标，从而弹回点击页。点击本身已用 setProgress 完成定位，
-    // 不需要这个回声再落地，故窗口内一律忽略「报告点击页」的回调。
-    const guard = seekEchoGuardRef.current
-    if (guard && Date.now() < guard.until && nativeEvent.position === guard.page + SENTINEL) return
-    // 所有回调一律进候选收敛，不在此处落地/锁定/改 pageRef。
-    // 真正落地只发生在防抖触发的 commitLanding（PagerView 已停稳）。
+    // 唯一判据：只认真实拖拽会话中的回调。程序 setPage（自动跟随/点歌词/goPage/定位）
+    // 与 seek 引起的回声都发生在会话外（userDragRef=false），在此直接丢弃。
+    if (!userDragRef.current) return
     scheduleLanding(nativeEvent.position)
   }, [scheduleLanding])
 
@@ -542,7 +481,6 @@ export default memo(({ componentId }: { componentId: string }) => {
     const target = clamp(pageForLine(lineIdx), 0, Math.max(0, realPageCount - 1))
     pageRef.current = target
     setPage(target)
-    dragAtRef.current = 0
     setInitialPage(target + SENTINEL)
     setPagerKey(k => k + 1)
     setPagerReady(true)
@@ -583,7 +521,6 @@ export default memo(({ componentId }: { componentId: string }) => {
     userPageLockRef.current = null
     clearLanding()
     syncModeRef.current = true
-    dragAtRef.current = 0
     // prev 定位到末页后必须锚定：切歌会把播放进度重置到开头，playLine 落在首页，
     // 自动跟随会据此把页面拉回第一页。锚定后页面停在末页，直到进度追上或用户操作。
     // next 定位首页与「从头播放」一致，无需锚定。
@@ -623,7 +560,6 @@ export default memo(({ componentId }: { componentId: string }) => {
     pendingSwitchRef.current = null
     syncModeRef.current = true
     anchorRef.current = false
-    dragAtRef.current = 0
     userDragRef.current = false
     setSelectedLine(null)
     pageRef.current = 0
@@ -641,10 +577,9 @@ export default memo(({ componentId }: { componentId: string }) => {
     cancelSwitchSeek()
     markSettle()
     const clickedPage = pageForLine(index)
-    // 立起回声守卫：窗口内忽略「报告点击页」的 PagerView 程序回声，
-    // 否则点段落再立即滑页时，回声会把落点覆盖回点击页。
-    seekEchoGuardRef.current = { page: clickedPage, until: Date.now() + 700 }
-    // 锁定点击行所在页：紧随其后的翻页/迟到 seek/回声都不能把页面拉回这一页
+    // 点击行的程序回声会在 onPageSelected 入口被过滤（此时非拖拽会话），
+    // 无需专用守卫；紧随其后的用户滑动落点照样 0 延迟跟手。
+    // 清掉浏览锁：seek 本身就是把播放挪到目标，理应正常跟随。
     lockUserPage(clickedPage, false)
     setSelectedLine(index)
     const time = lyricLines[index]?.time ?? 0

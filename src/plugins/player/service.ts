@@ -132,7 +132,9 @@ const registerPlaybackService = async() => {
         global.app_event.play()
         break
       case TPState.Buffering:
-        global.app_event.pause()
+        // seek/换源时的短暂缓冲不应视为"暂停"：pause() 会触发播放键变▶、
+        // 歌词暂停、进度轮询重启等全套连锁反应，表现为"快进时暂停并重新播放"。
+        // 缓冲只更新 waiting 状态，真正的暂停由 TPState.Paused 单独上报。
         global.app_event.playerWaiting()
         break
       case TPState.Connecting:
