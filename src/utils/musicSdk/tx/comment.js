@@ -73,6 +73,8 @@ const emojis = {
 
 const songIdMap = new Map()
 const promises = new Map()
+// songId 映射缓存上限：防止长时间使用后无限增长（丢失仅重新解析，不影响正确性）
+const SONG_ID_CACHE_LIMIT = 1000
 
 export default {
   _requestObj: null,
@@ -82,8 +84,9 @@ export default {
     if (songIdMap.has(songmid)) return songIdMap.get(songmid)
     if (promises.has(songmid)) return (await promises.get(songmid)).songId
     const promise = getMusicInfo(songmid)
-    promises.set(promise)
+    promises.set(songmid, promise)
     const info = await promise
+    if (songIdMap.size >= SONG_ID_CACHE_LIMIT) songIdMap.clear()
     songIdMap.set(songmid, info.songId)
     promises.delete(songmid)
     return info.songId

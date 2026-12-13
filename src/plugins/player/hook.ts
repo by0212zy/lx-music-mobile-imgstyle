@@ -126,6 +126,11 @@ export function useBufferProgress() {
       clearInterval(interval)
       interval = null
     }
+    // 统一创建定时器：卸载后绝不新建，避免异步 then 迟到创建无法清理的 interval
+    const ensureItv = () => {
+      if (isUnmounted || interval) return
+      interval = setInterval(updateBuffer, 1000)
+    }
     const updateBuffer = async() => {
       const buffered = await (duration ? TrackPlayer.getBufferedPosition() : Promise.all([TrackPlayer.getBufferedPosition(), TrackPlayer.getDuration()]).then(([buffered, _duration]) => {
         duration = _duration
@@ -161,7 +166,7 @@ export function useBufferProgress() {
           // console.log('state', 'Buffering')
           clearItv()
           duration = 0
-          interval = setInterval(updateBuffer, 1000)
+          ensureItv()
           void updateBuffer()
           break
         // case State.Connecting:
@@ -175,7 +180,9 @@ export function useBufferProgress() {
 
     void updateBuffer()
     void TrackPlayer.getState().then((state) => {
-      if (state == State.Buffering) interval = setInterval(updateBuffer, 1000)
+      // 组件可能已卸载且 cleanup 已执行，此时绝不新建 interval（否则永久泄漏）
+      if (isUnmounted) return
+      if (state == State.Buffering) ensureItv()
     })
     return () => {
       isUnmounted = true
